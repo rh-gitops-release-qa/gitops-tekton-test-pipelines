@@ -72,8 +72,11 @@ oras_push_tarball() {
     local tarball_name="${tag}.tar.gz"
     local full_ref="${quay_repo}:${tag}"
 
-    # Create tarball with path transformation
-    if ! tar czf "/tmp/${tarball_name}" --transform "s,^,${tarball_prefix}/," -C "$source_dir" .; then
+    # Everything uploaded here is public, so pack-logs.py leaves out credential files and
+    # redacts credentials inside logs. Every log upload goes through this function; anything
+    # new that uploads without it needs the same treatment.
+    if ! python3 "$(dirname "${BASH_SOURCE[0]}")/../pack-logs.py" \
+            "$source_dir" "/tmp/${tarball_name}" "$tarball_prefix"; then
         echo "ERROR: Failed to create tarball" >&2
         return 1
     fi
