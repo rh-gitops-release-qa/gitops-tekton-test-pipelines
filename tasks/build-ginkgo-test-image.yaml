@@ -14,7 +14,7 @@ spec:
   params:
     - name: SOURCE_URL
       type: string
-      description: Git URL of the catalog repo (from pipeline context)
+      description: Git URL of this repository
     - name: SOURCE_REVISION
       type: string
       description: Git commit SHA - used for tagging
@@ -22,6 +22,14 @@ spec:
       type: string
       default: "quay.io/devtools_gitops/test_image"
       description: Base image repository (without tag)
+    - name: LAYER_CACHE_REPO
+      type: string
+      default: ""
+      description: >-
+        Where the base and testsuites layers are looked up and pushed, when that should
+        differ from IMAGE_DESTINATION — e.g. keep reading the cached layers from quay.io
+        while the final image goes to the in-cluster registry. Empty means
+        IMAGE_DESTINATION.
     - name: DOCKERFILE_PATH
       type: string
       default: "test-image/Dockerfile"
@@ -71,7 +79,8 @@ spec:
         echo -n "${COMMIT_SHA}" > /workspace/source/COMMIT_SHA
 
     - name: check-cache
-      image: quay.io/skopeo/stable:v1.25.1@sha256:9ce297b1309340cb31cf4cd7529a638b912da0bbe30894e210dbf9aae9d8a5d5
+      # Pinned; :latest floats.
+      image: quay.io/skopeo/stable:v1.22.3@sha256:2681eccb8b02c495b013c2669cbf7f41d5c0b0b0e644e7c69bd3ea9bcb20641f
       volumeMounts:
         - name: source
           mountPath: /workspace/source
@@ -87,12 +96,22 @@ spec:
         SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-8)
         CONTEXT="/workspace/source/$(params.CONTEXT_DIR)"
         AUTH="--authfile=/credentials/.dockerconfigjson"
+        # Outage mode (IMAGE_DESTINATION is this cluster's registry): nothing is written to
+        # quay.io, so look the cached layers up anonymously. They are public, and quay.io
+        # can throttle or reject the push login while still serving anonymous pulls; with
+        # the login, a 429 here reads as "not found" and forces a rebuild and a quay push.
+        if [[ "$(params.IMAGE_DESTINATION)" == image-registry.openshift-image-registry.svc:5000/* ]]; then
+          echo '{}' > /tmp/anonymous-auth.json
+          AUTH="--authfile=/tmp/anonymous-auth.json"
+          echo "In-cluster destination: reading cached layers from quay.io anonymously"
+        fi
         BUILD_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 
         BASE_HASH=$(sha256sum "${CONTEXT}/$(params.BASE_DOCKERFILE)" | cut -c1-12)
-        BASE_IMAGE="$(params.IMAGE_DESTINATION):base-${BUILD_ARCH}-${BASE_HASH}"
+        LAYER_REPO="$(params.LAYER_CACHE_REPO)"; LAYER_REPO="${LAYER_REPO:-$(params.IMAGE_DESTINATION)}"
+        BASE_IMAGE="${LAYER_REPO}:base-${BUILD_ARCH}-${BASE_HASH}"
         TESTSUITES_HASH=$(cat "${CONTEXT}/$(params.BASE_DOCKERFILE)" "${CONTEXT}/Dockerfile.testsuites" | sha256sum | cut -c1-12)
-        TESTSUITES_IMAGE="$(params.IMAGE_DESTINATION):testsuites-${BUILD_ARCH}-${TESTSUITES_HASH}"
+        TESTSUITES_IMAGE="${LAYER_REPO}:testsuites-${BUILD_ARCH}-${TESTSUITES_HASH}"
 
         # Final image tag includes scripts content hash to ensure rebuilds when scripts change
         SCRIPTS_HASH=$(find "${CONTEXT}/scripts" -type f -exec sha256sum {} \; | sort | sha256sum | cut -c1-12)
@@ -125,9 +144,10 @@ spec:
         fi
 
     - name: build-and-push
-      # Pinned: buildah 1.45 mounts an overlay over the build context, which fails in
-      # Konflux pods ("mount overlay ... userxattr: invalid", exit 125). Check that before bumping.
-      image: quay.io/buildah/stable:v1.46.1@sha256:04901e724c5d1db62672c48472fe4b2b85daeb910d8a6f48fb5c4910dbba52bc
+      # Pinned: buildah 1.45 mounts an overlay over the build context, which fails in pods
+      # ("mount overlay ... userxattr: invalid", exit 125). Check that on every cluster
+      # that runs this before bumping.
+      image: quay.io/buildah/stable:v1.43.5@sha256:a6f96bfffc47f36462985573d85e87f782bf2d8b37e02cb3dd307713bfa6cc13
       workingDir: /workspace/source
       volumeMounts:
         - name: source
@@ -154,13 +174,30 @@ spec:
         COMMIT_SHA=$(cat /workspace/source/COMMIT_SHA)
         CONTEXT="/workspace/source/$(params.CONTEXT_DIR)"
 
-        export REGISTRY_AUTH_FILE=/credentials/.dockerconfigjson
+        # Registry auth: the Quay push credential, plus — when pushing to this cluster's own
+        # registry — the pod's ServiceAccount token and the service CA that signs the
+        # registry's certificate. The in-cluster registry is the fallback for when quay.io
+        # refuses writes; see TEST_IMAGE_REPO in the pipelines.
+        AUTHFILE=/tmp/registry-auth.json
+        cp /credentials/.dockerconfigjson "$AUTHFILE"
+        DEST_REGISTRY="$(params.IMAGE_DESTINATION)"; DEST_REGISTRY="${DEST_REGISTRY%%/*}"
+        if [[ "$DEST_REGISTRY" == image-registry.openshift-image-registry.svc:5000 ]]; then
+          # Outage mode: drop the quay.io login, so the cached layers are pulled anonymously
+          # (see check-cache). Only the ServiceAccount login below is used.
+          echo '{}' > "$AUTHFILE"
+          SA_DIR=/var/run/secrets/kubernetes.io/serviceaccount
+          mkdir -p "/etc/containers/certs.d/$DEST_REGISTRY"
+          cp "$SA_DIR/service-ca.crt" "/etc/containers/certs.d/$DEST_REGISTRY/ca.crt"
+          buildah login --authfile "$AUTHFILE" -u serviceaccount --password-stdin "$DEST_REGISTRY" < "$SA_DIR/token"
+        fi
+        export REGISTRY_AUTH_FILE="$AUTHFILE"
         BUILD_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 
         # --- Layer 1: Base image (tools + Go) ---
         BASE_DOCKERFILE="${CONTEXT}/$(params.BASE_DOCKERFILE)"
         BASE_HASH=$(sha256sum "${BASE_DOCKERFILE}" | cut -c1-12)
-        BASE_IMAGE="$(params.IMAGE_DESTINATION):base-${BUILD_ARCH}-${BASE_HASH}"
+        LAYER_REPO="$(params.LAYER_CACHE_REPO)"; LAYER_REPO="${LAYER_REPO:-$(params.IMAGE_DESTINATION)}"
+        BASE_IMAGE="${LAYER_REPO}:base-${BUILD_ARCH}-${BASE_HASH}"
 
         if [ "$(cat /cache-state/base)" = "hit" ]; then
             echo "Base image up to date, skipping base build."
@@ -184,7 +221,7 @@ spec:
         # --- Layer 2: Testsuites image (pre-compiled tests) ---
         TESTSUITES_DOCKERFILE="${CONTEXT}/Dockerfile.testsuites"
         TESTSUITES_HASH=$(cat "${BASE_DOCKERFILE}" "${TESTSUITES_DOCKERFILE}" | sha256sum | cut -c1-12)
-        TESTSUITES_IMAGE="$(params.IMAGE_DESTINATION):testsuites-${BUILD_ARCH}-${TESTSUITES_HASH}"
+        TESTSUITES_IMAGE="${LAYER_REPO}:testsuites-${BUILD_ARCH}-${TESTSUITES_HASH}"
 
         if [ "$(cat /cache-state/testsuites)" = "hit" ]; then
             echo "Testsuites image up to date, skipping testsuites build."

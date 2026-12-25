@@ -43,26 +43,73 @@ spec:
   steps:
     - name: report
       image: registry.access.redhat.com/ubi9/ubi-minimal:latest
-      args: ["$(params.verdicts[*])"]
+      # Three arrays, one entry per leg each, separated by "--".
+      args: ["$(params.verdicts[*])", "--", "$(params.clusters[*])", "--", "$(params.suites[*])"]
       script: |
         #!/bin/bash
         # Plain stdout. This is a Tekton task, not a GitHub Actions step — there is
         # no $GITHUB_STEP_SUMMARY here, and referencing one under `set -u` is an
         # unbound variable that fails the step.
         set -uo pipefail
+        verdicts=(); clusters=(); suites=(); part=0
+        for a in "$@"; do
+          if [[ "$a" == "--" ]]; then part=$((part+1)); continue; fi
+          case $part in
+            0) verdicts+=("$a") ;;
+            1) clusters+=("$a") ;;
+            *) suites+=("$a") ;;
+          esac
+        done
+
+        # Each leg's suites result is one line per suite ("script outcome [passed
+        # failed]"), followed, for a failed suite, by tab-indented lines from
+        # classify-failures.py: new failures by name, known ones as a count with
+        # reasons. A failure that no entry explains, new or not, is reported
+        # as unexplained.
+        body=""; new=0; known=0
+        settle() { (( open )) && { new=$((new+1)); body+=$'\n'"        UNEXPLAINED: failed without naming a test"; }; open=0; }
+        for i in "${!verdicts[@]}"; do
+          body+=$'\n'"  leg $((i+1)) (${clusters[$i]:-unknown}): ${verdicts[$i]}"
+          open=0; failedsuites=0
+          while IFS= read -r raw; do
+            [[ -z "${raw//[[:space:]]/}" || "$raw" == no-suites ]] && continue
+            if [[ "$raw" == $'\t'* ]]; then
+              IFS=$'\t' read -r kind a b <<<"$raw"
+              open=0
+              case "$kind" in
+                new)         body+=$'\n'"        UNEXPLAINED: $a"; new=$((new+1)) ;;
+                new-more)    body+=$'\n'"        ...and $a more unexplained"; new=$((new+a)) ;;
+                known)       body+=$'\n'"        $a known: $b"; known=$((known+a)) ;;
+                known-suite) body+=$'\n'"        known: $a"; known=$((known+1)) ;;
+              esac
+              continue
+            fi
+            settle
+            read -r script outcome passed failed <<<"$raw"
+            [[ "$outcome" == pass ]] || { open=1; failedsuites=$((failedsuites+1)); }
+            body+=$'\n'"      $outcome  ${script%.sh}${passed:+ ($passed passed, $failed failed)}"
+          done <<<"${suites[$i]:-}"
+          settle
+          # A leg that failed outside its suites (claim, install, a crash) is never known.
+          if [[ "${verdicts[$i]}" != pass && $failedsuites == 0 ]]; then
+            body+=$'\n'"        UNEXPLAINED: failed before or outside its suites"; new=$((new+1))
+          fi
+        done
+
+        status="$(params.aggregateStatus)"
+        if (( new )); then head="$new unexplained, $known known failures"
+        elif (( known )); then head="known failures only ($known)"
+        else head="no test failures"
+        fi
         echo "=========================================================="
         echo " z-stream run $(params.pipelineRunName)"
-        echo " overall: $(params.aggregateStatus)"
+        echo " overall: $status, $head"
         echo "=========================================================="
-        i=0
-        for v in "$@"; do
-          echo "  leg $i: $v"
-          i=$((i+1))
-        done
+        printf '%s\n' "${body#$'\n'}"
         echo
-        echo "Per-suite results, including which specs failed, are in"
-        echo "rh-gitops-release-qa/catalog-results — one row per suite, tagged"
-        echo "with this run name."
+        echo "Known failures are listed in known-failures.yaml in"
+        echo "rh-gitops-release-qa/catalog-results. They still fail the run. That"
+        echo "repo also has one row per suite, tagged with this run name."
 
     # Posts the same summary to Slack, one line per suite plus its failures, new ones by
     # name and known ones as a count. Only runs that reach the
@@ -127,6 +174,7 @@ spec:
         for i in "${!verdicts[@]}"; do
           body+=$'\n\n'"*Leg $((i+1))* (${clusters[$i]:-unknown}): ${verdicts[$i]}"
           lines="${suites[$i]:-}"
+          [[ "$lines" == no-suites ]] && lines=""     # written by a leg that ran none
           [[ -z "$lines" ]] && body+=$'\n'"    no suites ran (the claim or the install failed)"
           open=0   # 1 while the current suite has failed and nothing has explained it yet
           failedsuites=0

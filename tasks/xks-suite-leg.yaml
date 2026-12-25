@@ -1,0 +1,864 @@
+---
+# One leg of the xks pipeline: take a non-OpenShift Kubernetes cluster (EKS or GKE),
+# install the GitOps operator on it from its Helm chart, run the xks-labelled suites,
+# publish each suite's result, and hand the cluster back.
+#
+# The sibling of hive-suite-leg, with the same step layout and the same failure contract:
+# every step records its failure in /shared/failed instead of aborting, so later suites,
+# publishing and release still run, and the verdict step at the end decides the leg. What
+# differs is only what is OpenShift-specific there — how a cluster is obtained (a Hive
+# ClusterClaim) and how the operator is installed (an OLM Subscription from a catalog).
+#
+# Cluster contract. Everything after acquire-cluster reads one self-contained kubeconfig
+# at /shared/kubeconfig and knows nothing about the cloud. That kubeconfig must not depend
+# on a cloud CLI: CAPA's EKS kubeconfig carries a presigned STS token that is stale within
+# a minute, and GKE's needs gke-gcloud-auth-plugin. Mint a ServiceAccount token on the
+# cluster instead (see eks-clusters/README.md). This prototype takes that kubeconfig from
+# a Secret; provisioning a cluster per leg can later replace acquire-cluster and
+# release-cluster without touching the steps in between.
+#
+# One cluster per leg. The sequential suites change cluster-scoped state, so two legs
+# must not share a cluster; to run several suites on one cluster, list them in one leg.
+# The cluster lock enforces that: a leg holds kube-system/gitops-xks-lock from
+# acquire-cluster to release-cluster, and waits for it if another run (ours or
+# downstream-CI's) has it. While holding it, reset-cluster wipes what earlier runs left.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: xks-suite-leg
+spec:
+  description: |
+    Installs the GitOps operator from its Helm chart on an EKS or GKE cluster, runs the
+    given xks suites on it and publishes one result row per suite.
+  params:
+    - name: suites
+      type: string
+      description: >-
+        Comma-separated list of test scripts to run on this cluster, in order, e.g.
+        "run-parallel-tests.sh,run-sequential-tests.sh".
+    - name: testImageUrl
+      type: string
+    - name: pipelineRunName
+      type: string
+    - name: platform
+      type: string
+      description: >-
+        "eks" or "gke". Checked against the cluster's own server version before anything
+        is installed, so results are never published under the wrong platform.
+    - name: clusterSecretRef
+      type: string
+      description: >-
+        Secret in this namespace whose `kubeconfig` key is a self-contained kubeconfig for
+        the cluster (ServiceAccount token, no exec plugin).
+    - name: chartRef
+      type: string
+      default: oci://quay.io/anjoseph/openshift-gitops-operator-chart
+    - name: chartVersion
+      type: string
+      default: 1.22.0
+    - name: namespace
+      type: string
+      # Not the chart's example namespace. With NON_OLM set, the test fixtures look up
+      # deployment openshift-gitops-operator-controller-manager in exactly this namespace
+      # (test/openshift/e2e/ginkgo/fixture/fixture.go), and the chart hardcodes that
+      # deployment name, so only the namespace has to match.
+      default: openshift-gitops-operator
+    - name: installTimeout
+      type: string
+      default: 10m
+    - name: labelFilter
+      type: string
+      # Stricter than upstream's own xks targets, which use XKS_LABEL_FILTER="!openshift".
+      # `!xks` additionally drops 1-135's imagePullSecret propagation Context, the one spec
+      # carrying Label("xks") on the test branch. It cannot run alongside the others here:
+      # it creates a labelled pull Secret in the operator namespace and assumes it is the
+      # only one, while the chart's install already put one there — the operator then stops
+      # propagating entirely and the leftover Secret breaks image pulls for later specs.
+      default: "!openshift && !xks"
+    - name: ginkgoSkip
+      type: string
+      default: ""
+      description: >-
+        Extra ginkgo --skip regex for this run, added to the suites' own skip lists. For
+        excluding specs known not to fit the environment without editing those lists.
+        1-135 used to be excluded here; it is covered by `!xks` in labelFilter now, which
+        is the same exclusion expressed where the test branch declares it.
+    - name: ginkgoFocusFile
+      type: string
+      default: ""
+      description: >-
+        Ginkgo --focus-file regex: run only specs whose *file* matches. Empty (the
+        default) runs everything the other filters select. This is for re-running a
+        known set of failures on a second platform to tell a platform problem from a
+        harness one -- the same specs, the same image, one variable changed. Note that
+        focusing by file runs every spec in a matching file, not only the one that
+        failed, which is usually what you want for that comparison.
+
+    - name: testRepoUrl
+      type: string
+      # The xks port, not redhat-developer/gitops-operator@v1.22. Not for the Make targets
+      # or the xks label — v1.22 (c677b504) already has both. What the fork adds is the
+      # work of making specs actually pass off OpenShift: 27 test files rewritten, and
+      # Label("openshift") dropped from 19 specs whose bodies no longer need the
+      # openshift-gitops default instance. So it selects MORE than v1.22 under the same
+      # filter, not less. A fork on an unmerged branch; retarget once it lands upstream.
+      default: https://github.com/anandrkskd/gitops-operator
+    - name: testRepoBranch
+      type: string
+      default: port-tests-to-xks
+    - name: quayRepo
+      type: string
+      default: quay.io/devtools_gitops/test_image
+    - name: lockWaitMinutes
+      type: string
+      description: How long to wait for another run to free the cluster before failing.
+      default: "45"
+  results:
+    - name: verdict
+      description: '"pass" or "fail" for this leg.'
+    - name: clusterName
+      description: Cluster this leg ran on.
+  volumes:
+    - name: shared
+      emptyDir: {}
+    - name: cluster-kubeconfig
+      secret:
+        secretName: $(params.clusterSecretRef)
+    - name: quay-credentials
+      secret:
+        secretName: gitops-test-runner-image-push
+    # The chart's pullSecret. Every operator and operand image in the chart is a
+    # quay.io/redhat-user-workloads digest, and redis and haproxy come from
+    # registry.redhat.io; this secret carries both.
+    - name: quay-pull-credentials
+      secret:
+        secretName: gitops-quay-pull-secret-merged
+    - name: deploy-key
+      secret:
+        secretName: catalog-results-deploy-key
+        optional: true
+        defaultMode: 0400
+  sidecars:
+    # Renews the cluster lock every 2 minutes while the steps run. It dies with the pod, so
+    # the 10-minute lease then runs out on its own.
+    - name: lock-renewer
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+      env:
+        - name: KUBECONFIG
+          value: /shared/kubeconfig
+        - name: LOCK_HOLDER
+          value: xks/$(context.taskRun.name)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        until [[ -f /shared/lock-held ]]; do sleep 5; done
+        . /shared/xks-lock.sh
+        while sleep 120; do
+          [[ -f /shared/lock-released ]] && exit 0
+          if ! CUR=$(lock_get); then
+            echo "cannot read the cluster lock; retrying"
+            continue
+          fi
+          HOLDER=$(jq -r '.spec.holderIdentity // ""' <<<"$CUR")
+          if [[ "$HOLDER" != "$LOCK_HOLDER" ]]; then
+            [[ -f /shared/lock-released ]] && exit 0
+            echo "::error::lost the cluster lock to '${HOLDER}'; results from here on may be mixed with another run's"
+            echo "lock-lost" >> /shared/failed
+            exit 0
+          fi
+          jq --arg t "$(lock_now)" '.spec.renewTime = $t' <<<"$CUR" | lock_put ||
+            echo "could not renew the cluster lock; retrying"
+        done
+  steps:
+    # ------------------------------------------------------------- acquire -------
+    - name: acquire-cluster
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        - name: cluster-kubeconfig
+          mountPath: /cluster
+          readOnly: true
+      env:
+        - name: PLATFORM
+          value: $(params.platform)
+        - name: CLUSTER_SECRET
+          value: $(params.clusterSecretRef)
+        - name: LOCK_HOLDER
+          value: xks/$(context.taskRun.name)
+        - name: LOCK_WAIT_MINUTES
+          value: $(params.lockWaitMinutes)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        : > /shared/failed
+        printf '%s' "$CLUSTER_SECRET" > /shared/cluster-name
+        cp /cluster/kubeconfig /shared/kubeconfig && chmod 600 /shared/kubeconfig
+        export KUBECONFIG=/shared/kubeconfig
+
+        if ! VERSION_JSON=$(oc version -o json 2>/dev/null) || \
+           ! SERVER=$(jq -r '.serverVersion.gitVersion // empty' <<<"$VERSION_JSON") || \
+           [[ -z "$SERVER" ]]; then
+          echo "::error::cannot reach the cluster with the kubeconfig in secret $CLUSTER_SECRET"
+          echo "acquire" >> /shared/failed
+          exit 0
+        fi
+        echo "cluster: $(oc whoami --show-server)  server version: $SERVER"
+
+        # The server version names its distribution (v1.35.3-eks-..., v1.35.1-gke.100).
+        # Refuse a mismatch rather than publish EKS rows from a GKE cluster, or OpenShift
+        # rows labelled as either.
+        case "$PLATFORM:$SERVER" in
+          eks:*-eks-*|gke:*-gke.*) ;;
+          *)
+            echo "::error::platform is '$PLATFORM' but the cluster reports $SERVER"
+            echo "platform-mismatch" >> /shared/failed
+            exit 0 ;;
+        esac
+        # Not the route.openshift.io API: anyone can apply the Route CRD to a plain cluster
+        # (someone did, on gke-gitops-1, on 2026-10-13), and reset-cluster removes it anyway.
+        # openshift-config is a namespace only OpenShift itself creates.
+        if oc get namespace openshift-config >/dev/null 2>&1; then
+          echo "::error::this is an OpenShift cluster; use the z-stream pipeline for it"
+          echo "platform-mismatch" >> /shared/failed
+          exit 0
+        fi
+
+        MINOR=$(sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/' <<<"$SERVER")
+        printf '%s' "$SERVER" > /shared/kubernetes-version
+        printf '%s-%s' "$PLATFORM" "$MINOR" > /shared/platform-label
+        echo "platform label: $(cat /shared/platform-label)"
+
+        # ---- cluster lock ----
+        # These clusters are shared with downstream-CI's xks-test-pipeline, and a leg wipes
+        # the cluster before it installs (reset-cluster). Both pipelines hold the Lease
+        # kube-system/gitops-xks-lock while they use a cluster; the protocol is in
+        # eks-clusters/README.md. Ours is 10 minutes long and renewed by the lock-renewer
+        # sidecar, so a cancelled or timed-out run frees the cluster soon after it dies.
+        # The helpers go to /shared because the sidecar and release-cluster need them too.
+        cat > /shared/xks-lock.sh <<'LIB'
+        LOCK=(lease gitops-xks-lock -n kube-system)
+        lock_now() { date -u +%Y-%m-%dT%H:%M:%S.000000Z; }
+        lock_get() { oc get "${LOCK[@]}" -o json 2>/dev/null; }
+        # Writes back a changed copy of the Lease as read. The copy carries its
+        # resourceVersion, so this fails if anyone else wrote the Lease in between.
+        lock_put() { oc replace -f - >/dev/null 2>&1; }
+        # When the lease runs out, in epoch seconds. An empty holder means free.
+        lock_expiry() {
+          jq -r '((.spec.renewTime // .spec.acquireTime // "1970-01-01T00:00:00Z")
+                  | sub("\\.[0-9]+"; "") | fromdateiso8601) + (.spec.leaseDurationSeconds // 0)'
+        }
+        LIB
+        . /shared/xks-lock.sh
+
+        DEADLINE=$(( $(date +%s) + LOCK_WAIT_MINUTES * 60 ))
+        TAKE='.spec.holderIdentity = $h | .spec.leaseDurationSeconds = 600
+              | .spec.acquireTime = $t | .spec.renewTime = $t'
+        while :; do
+          NEW=$(jq -n --arg h "$LOCK_HOLDER" --arg t "$(lock_now)" \
+            '{apiVersion: "coordination.k8s.io/v1", kind: "Lease",
+              metadata: {name: "gitops-xks-lock", namespace: "kube-system"}, spec: {}}'" | $TAKE")
+          if oc create -f - <<<"$NEW" >/dev/null 2>&1; then break; fi
+          if CUR=$(lock_get); then
+            HOLDER=$(jq -r '.spec.holderIdentity // ""' <<<"$CUR")
+            EXPIRY=$(lock_expiry <<<"$CUR")
+            if [[ -z "$HOLDER" ]] || (( $(date +%s) >= EXPIRY )); then
+              [[ -n "$HOLDER" ]] && echo "::warning::taking the cluster lock from $HOLDER, whose lease ran out at $(date -u -d "@$EXPIRY" +%H:%MZ)"
+              jq --arg h "$LOCK_HOLDER" --arg t "$(lock_now)" "$TAKE" <<<"$CUR" | lock_put && break
+              continue
+            fi
+          fi
+          if (( $(date +%s) >= DEADLINE )); then
+            echo "::error::cluster $CLUSTER_SECRET is busy: locked by ${HOLDER:-?} (or the lock cannot be read); waited ${LOCK_WAIT_MINUTES}m"
+            echo "cluster-busy" >> /shared/failed
+            exit 0
+          fi
+          echo "cluster is locked by ${HOLDER:-?}; waiting until $(date -u -d "@$DEADLINE" +%H:%MZ) at most"
+          sleep 60
+        done
+        touch /shared/lock-held
+        echo "cluster lock taken: $LOCK_HOLDER"
+
+    # --------------------------------------------------------------- reset -------
+    # Every leg starts from a clean cluster, so nobody has to clean up by hand between runs
+    # and nothing a previous run left behind (an older operator, test namespaces stuck
+    # Terminating, CRDs at another version, a stray Route CRD) can change the result. The
+    # previous run's leftovers are kept until then, for debugging.
+    #
+    # What goes: every namespace except the cloud's own (KEEP_NAMESPACES) and any labelled
+    # gitops-xks/keep=true; every CRD in an argoproj.io, *.openshift.io or monitoring.coreos.com
+    # group (argo-rollouts-manager's e2e script adds ServiceMonitor alone, and the GitOps
+    # operator crash-loops on a monitoring.coreos.com group without Prometheus); webhooks
+    # and APIServices served from a namespace that goes; cluster roles and bindings named
+    # for Argo CD or GitOps, or bound to a ServiceAccount in a namespace that goes. To keep
+    # something on these clusters, label its namespace gitops-xks/keep=true.
+    #
+    # Refuses unless the kubeconfig is the gitops-xks-pipeline ServiceAccount, which only
+    # scripts/mint-pipeline-kubeconfig.sh creates on a cluster set aside for this, the
+    # cluster is not OpenShift, and this leg holds the cluster lock.
+    - name: reset-cluster
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+      env:
+        - name: KUBECONFIG
+          value: /shared/kubeconfig
+        - name: PIPELINE_SA
+          value: system:serviceaccount:kube-system:gitops-xks-pipeline
+        - name: KEEP_NAMESPACES
+          value: '^(default|kube-.*|gke-.*|gmp-.*|amazon-.*|aws-.*|eks-.*)$'
+        - name: CRD_GROUPS
+          value: '(^|\.)argoproj\.io$|\.openshift\.io$|^monitoring\.coreos\.com$'
+        - name: CLUSTER_RBAC_NAMES
+          value: 'argo|gitops'
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        if grep -q . /shared/failed 2>/dev/null; then
+          echo "skipping reset — an earlier step failed"
+          exit 0
+        fi
+        refuse() { echo "::error::not resetting the cluster: $*"; echo "reset" >> /shared/failed; exit 0; }
+
+        ME=$(oc create -o jsonpath='{.status.userInfo.username}' -f - 2>/dev/null \
+               <<<'{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}')
+        [[ "$ME" == "$PIPELINE_SA" ]] || \
+          refuse "the kubeconfig acts as '${ME:-unknown}', not $PIPELINE_SA; only clusters set up with scripts/mint-pipeline-kubeconfig.sh are reset"
+        oc get namespace openshift-config >/dev/null 2>&1 && refuse "openshift-config exists; this is OpenShift"
+        [[ -f /shared/lock-held ]] || refuse "this leg does not hold the cluster lock"
+
+        mapfile -t DOOMED < <(oc get namespaces -o json | jq -r --arg keep "$KEEP_NAMESPACES" \
+          '.items[] | select((.metadata.name | test($keep) | not)
+                             and .metadata.labels["gitops-xks/keep"] != "true") | .metadata.name')
+        mapfile -t CRDS < <(oc get crd -o json | jq -r --arg g "$CRD_GROUPS" \
+          '.items[] | select(.spec.group | test($g)) | .metadata.name')
+        DOOMED_JSON=$(printf '%s\n' "${DOOMED[@]}" | jq -R 'select(length > 0)' | jq -s .)
+        echo "resetting: ${#DOOMED[@]} namespaces, ${#CRDS[@]} CRDs"
+        for ns in "${DOOMED[@]}"; do echo "  namespace $ns"; done
+        if (( ${#DOOMED[@]} == 0 && ${#CRDS[@]} == 0 )); then
+          echo "already clean"
+          exit 0
+        fi
+
+        # 1. Webhooks and APIServices first: one whose Service is gone rejects or stalls
+        #    every request it matches, the deletes below included.
+        for kind in validatingwebhookconfigurations mutatingwebhookconfigurations; do
+          oc get "$kind" -o json | jq -r --argjson ns "$DOOMED_JSON" \
+            '.items[] | select(any(.webhooks[]?; .clientConfig.service.namespace as $n
+                                   | $n != null and ($ns | index($n)))) | .metadata.name' |
+            while read -r n; do oc delete "$kind" "$n" --wait=false >/dev/null && echo "  deleted $kind/$n"; done
+        done
+        oc get apiservices -o json | jq -r --argjson ns "$DOOMED_JSON" \
+          '.items[] | select(.spec.service.namespace as $n | $n != null and ($ns | index($n)))
+           | .metadata.name' |
+          while read -r n; do oc delete apiservice "$n" --wait=false >/dev/null && echo "  deleted apiservice/$n"; done
+
+        # 2. Stop every controller in those namespaces, the operator included, so nothing
+        #    puts back the finalizers cleared next.
+        for ns in "${DOOMED[@]}"; do
+          oc scale deployment,statefulset --all --replicas=0 -n "$ns" >/dev/null 2>&1
+        done
+
+        # 3. Argo CD's resources carry finalizers that only their (now stopped) controllers
+        #    remove; left alone they hold a namespace in Terminating for good.
+        clear_finalizers() {  # resource, namespace ("" for all)
+          local scope=(-A)
+          [[ -n "$2" ]] && scope=(-n "$2")
+          oc get "$1" "${scope[@]}" -o json 2>/dev/null | jq -r \
+            '.items[] | select((.metadata.finalizers // []) | length > 0)
+             | [.metadata.namespace // "", .metadata.name] | @tsv' |
+            while IFS=$'\t' read -r ns name; do
+              oc patch "$1" "$name" ${ns:+-n "$ns"} --type=merge \
+                -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 &&
+                echo "  cleared finalizers on $1 ${ns:+$ns/}$name"
+            done
+        }
+        for crd in "${CRDS[@]}"; do clear_finalizers "$crd" ""; done
+
+        # 4. The namespaces. Anything still holding one after 3 minutes gets its
+        #    finalizers cleared, whatever kind it is.
+        remaining() { oc get namespaces "${DOOMED[@]}" -o name 2>/dev/null | sed 's|^namespace/||'; }
+        wait_gone() {
+          local i
+          for ((i = 0; i < $1; i++)); do [[ -z "$(remaining)" ]] && return 0; sleep 10; done
+          return 1
+        }
+        if (( ${#DOOMED[@]} )); then
+          oc delete namespaces "${DOOMED[@]}" --wait=false >/dev/null
+          if ! wait_gone 18; then
+            mapfile -t KINDS < <(oc api-resources --verbs=list,patch --namespaced -o name 2>/dev/null)
+            for ns in $(remaining); do
+              echo "  $ns is still terminating; clearing what holds it"
+              for kind in "${KINDS[@]}"; do clear_finalizers "$kind" "$ns"; done
+            done
+            wait_gone 12 || refuse "namespaces still terminating after 5 minutes: $(remaining | tr '\n' ' ')"
+          fi
+        fi
+
+        # 5. CRDs, now that nothing in a namespace depends on them.
+        if (( ${#CRDS[@]} )); then
+          oc delete crd "${CRDS[@]}" --timeout=3m >/dev/null || refuse "could not delete every CRD"
+          echo "  deleted ${#CRDS[@]} CRDs"
+        fi
+
+        # 6. Cluster-wide RBAC the operator, its operands and the suites left behind.
+        for kind in clusterrolebindings clusterroles; do
+          oc get "$kind" -o json | jq -r --arg re "$CLUSTER_RBAC_NAMES" --argjson ns "$DOOMED_JSON" \
+            '.items[] | .metadata.name as $name
+             | select($name != "gitops-xks-pipeline" and ($name | startswith("system:") | not))
+             | select(($name | test($re; "i"))
+                      or any(.subjects[]?; .namespace as $n | $n != null and ($ns | index($n))))
+             | $name' |
+            while read -r n; do oc delete "$kind" "$n" >/dev/null && echo "  deleted $kind/$n"; done
+        done
+        echo "cluster reset"
+
+    # -------------------------------------------------------------- render -------
+    # In a helm image rather than the test image, which has no helm. The rendered manifest
+    # contains the pull secret, so it stays in /shared (an emptyDir that is never
+    # uploaded) and install-operator deletes it once applied.
+    - name: render-chart
+      image: docker.io/alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        - name: quay-pull-credentials
+          mountPath: /quay-pull-credentials
+          readOnly: true
+      env:
+        - name: CHART_REF
+          value: $(params.chartRef)
+        - name: CHART_VERSION
+          value: $(params.chartVersion)
+        - name: NAMESPACE
+          value: $(params.namespace)
+        - name: HOME
+          value: /tmp
+      script: |
+        #!/bin/sh
+        set -u
+        if grep -q . /shared/failed 2>/dev/null; then
+          echo "skipping render — acquire-cluster failed"
+          exit 0
+        fi
+        # Same values as the chart's published install instructions. Those pipe through
+        # `tail -n +3` because `helm template oci://...` prints "Pulled:" and "Digest:" to
+        # stdout ahead of the manifests, which then fail to apply as a document with no
+        # kind. Pulling first and templating the local copy keeps stdout to manifests only,
+        # without depending on exactly two lines of noise.
+        #   - propagate-image-pull-secret: the operator copies the pull secret to every
+        #     operand ServiceAccount, which is what lets operands pull at all here.
+        #   - ENABLE_CONVERSION_WEBHOOK=false: the webhook needs cert-manager for its
+        #     serving certificate, and these clusters do not run it.
+        rm -rf /tmp/chart && mkdir -p /tmp/chart
+        # The Konflux tenant's chart repo stopped allowing anonymous pulls between 12-11 and
+        # 12-14 (401). The mounted pull secret can read it, but only under its path-scoped key
+        # quay.io/redhat-user-workloads/rh-openshift-gitops-tenant; helm looks credentials up
+        # by host, so it would use the plain quay.io entry, which cannot. Copy that one
+        # credential under quay.io into a helm registry config. No jq in this image, hence sed;
+        # the value is never printed.
+        REGCFG=""
+        if [ -f /quay-pull-credentials/.dockerconfigjson ]; then
+          TENANT_AUTH=$(tr -d '\n' < /quay-pull-credentials/.dockerconfigjson \
+            | sed -n 's|.*"quay\.io/redhat-user-workloads/rh-openshift-gitops-tenant": *{[^}]*"auth": *"\([^"]*\)".*|\1|p')
+          if [ -n "$TENANT_AUTH" ]; then
+            REGCFG=/tmp/helm-registry.json
+            umask 077
+            printf '{"auths":{"quay.io":{"auth":"%s"}}}' "$TENANT_AUTH" > "$REGCFG"
+          fi
+          unset TENANT_AUTH
+        fi
+        if ! helm pull "$CHART_REF" --version "$CHART_VERSION" --untar --untardir /tmp/chart \
+               > /shared/helm-pull.log 2>&1 \
+           && ! { [ -n "$REGCFG" ] && helm pull "$CHART_REF" --version "$CHART_VERSION" --untar \
+                    --untardir /tmp/chart --registry-config "$REGCFG" >> /shared/helm-pull.log 2>&1; }; then
+          echo "::error::helm pull $CHART_REF $CHART_VERSION failed (anonymous${REGCFG:+ and with the tenant credential})"
+          cat /shared/helm-pull.log
+          echo "render" >> /shared/failed
+          exit 0
+        fi
+        CHART_DIR=$(find /tmp/chart -mindepth 1 -maxdepth 1 -type d | head -1)
+        if ! helm template openshift-gitops-operator "$CHART_DIR" \
+               --namespace "$NAMESPACE" \
+               --include-crds \
+               --set-file pullSecret.dockerConfigJson=/quay-pull-credentials/.dockerconfigjson \
+               --set 'pullSecret.labels.operator\.argoproj\.io/propagate-image-pull-secret=true' \
+               --set env.ENABLE_CONVERSION_WEBHOOK=false \
+               > /shared/operator.yaml 2> /shared/helm-template.err; then
+          echo "::error::helm template failed"
+          cat /shared/helm-template.err
+          echo "render" >> /shared/failed
+          exit 0
+        fi
+        cat /shared/helm-template.err
+        sed -n 's/^appVersion: *//p' "$CHART_DIR/Chart.yaml" | tr -d '"' > /shared/chart-app-version
+        echo "rendered $CHART_REF $CHART_VERSION (operator $(cat /shared/chart-app-version)):" \
+             "$(grep -c '^kind:' /shared/operator.yaml) objects"
+
+    # ---------------------------------------------------------------- crds -------
+    # The chart stopped shipping CRDs. quay.io/anjoseph/openshift-gitops-operator-chart
+    # :1.22.0 was republished on 2026-09-16 13:34Z with no crds/ directory and no CRD
+    # templates — nothing in it mentions CRDs at all — so `helm template --include-crds`
+    # has nothing to include and install-operator-helm.sh dies applying an empty CRD file
+    # ("error: no objects passed to apply"). That tag is mutable and the previous, working
+    # manifest has already been garbage-collected from Quay, so it cannot be pinned.
+    #
+    # Until the chart is fixed, take the CRDs from the operator source at the same
+    # revision the tests come from. That is what the kind CI this suite is modelled on
+    # does anyway: `make install`, i.e. config/crd, with the webhook and cainjection
+    # patches commented out — and config/crd/bases is exactly that set without them.
+    #
+    # Appended to the rendered chart rather than applied here, deliberately: the catalog
+    # repo's install-operator-helm.sh already splits CRDs out of the manifest and applies
+    # them first and Established, so nothing there has to change. It is also self-healing
+    # — it only fires when the rendered manifest has no CRDs, so the day the chart ships
+    # them again this step reports that and does nothing.
+    - name: add-missing-crds
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+      env:
+        - name: TEST_REPO_URL
+          value: $(params.testRepoUrl)
+        - name: TEST_REPO_BRANCH
+          value: $(params.testRepoBranch)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        if grep -q . /shared/failed 2>/dev/null; then
+          echo "skipping CRDs — an earlier step failed"
+          exit 0
+        fi
+        if grep -q '^kind: CustomResourceDefinition' /shared/operator.yaml; then
+          echo "the chart rendered CRDs of its own; nothing to add"
+          exit 0
+        fi
+        echo "chart rendered no CRDs — taking them from ${TEST_REPO_URL}@${TEST_REPO_BRANCH}"
+
+        # Blobless and sparse so this is a few hundred KB rather than the whole history;
+        # the plain shallow clone is the fallback for a git too old for --sparse.
+        rm -rf /tmp/crdsrc
+        if ! { git clone --depth 1 --branch "$TEST_REPO_BRANCH" --filter=blob:none --sparse \
+                 "$TEST_REPO_URL" /tmp/crdsrc >/dev/null 2>&1 &&
+               git -C /tmp/crdsrc sparse-checkout set config/crd/bases >/dev/null 2>&1; }; then
+          rm -rf /tmp/crdsrc
+          if ! git clone --depth 1 --branch "$TEST_REPO_BRANCH" \
+                 "$TEST_REPO_URL" /tmp/crdsrc >/dev/null 2>&1; then
+            echo "::error::could not clone $TEST_REPO_URL@$TEST_REPO_BRANCH for its CRDs"
+            echo "crds" >> /shared/failed
+            exit 0
+          fi
+        fi
+
+        shopt -s nullglob
+        CRDS=(/tmp/crdsrc/config/crd/bases/*.yaml)
+        if [[ ${#CRDS[@]} -eq 0 ]]; then
+          echo "::error::no CRDs under config/crd/bases in $TEST_REPO_URL@$TEST_REPO_BRANCH"
+          echo "crds" >> /shared/failed
+          exit 0
+        fi
+        for f in "${CRDS[@]}"; do
+          printf -- '---\n' >> /shared/operator.yaml
+          cat "$f" >> /shared/operator.yaml
+        done
+        rm -rf /tmp/crdsrc
+        echo "added ${#CRDS[@]} CRD files from config/crd/bases:" \
+             "$(grep -c '^kind: CustomResourceDefinition' /shared/operator.yaml) CRDs," \
+             "$(grep -c '^kind:' /shared/operator.yaml) objects in the manifest"
+
+    # ------------------------------------------------------------ registry -------
+    # The same 2026-09-16 chart push that dropped the CRDs also moved every GitOps image
+    # from quay.io/redhat-user-workloads/rh-openshift-gitops-tenant to
+    # registry.redhat.io/openshift-gitops-1 — 26 of the 31, with redis and haproxy left on
+    # the registry.redhat.io paths they always had. Those Red Hat paths are not published
+    # yet, so every pull fails `not found` and the operator never rolls out:
+    #
+    #   registry.redhat.io/openshift-gitops-1/gitops-rhel9-operator@sha256:8afeee5e…:
+    #     failed to resolve reference: not found
+    #
+    # The digests did not change in that move — sha256:8afeee5e… is byte-for-byte the
+    # image the passing runs ran, just addressed somewhere that does not serve it yet. So
+    # pointing those references back at the tenant repo restores exactly the images the
+    # chart intends, and changes nothing about what is under test. The pull secret already
+    # covers both registries; that is how the previous chart pulled at all.
+    #
+    # Only the openshift-gitops-1 prefix is rewritten. registry.redhat.io/rhel9/redis-7
+    # and registry.redhat.io/openshift4/ose-haproxy-router-rhel9 are real published
+    # images and are left alone.
+    #
+    # Self-limiting: it first asks the registry whether the image is there, and does
+    # nothing once it is. So this stops applying by itself when the release publishes,
+    # rather than silently pinning the suite to the tenant repo forever.
+    - name: retarget-unpublished-images
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        - name: quay-pull-credentials
+          mountPath: /quay-pull-credentials
+          readOnly: true
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        if grep -q . /shared/failed 2>/dev/null; then
+          echo "skipping registry check — an earlier step failed"
+          exit 0
+        fi
+        UNPUBLISHED=registry.redhat.io/openshift-gitops-1/
+        TENANT=quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/
+
+        PROBE=$(grep -om1 "${UNPUBLISHED}[^\"' ]*" /shared/operator.yaml)
+        if [[ -z "$PROBE" ]]; then
+          echo "no ${UNPUBLISHED} images in the manifest; nothing to retarget"
+          exit 0
+        fi
+        if oc image info --registry-config=/quay-pull-credentials/.dockerconfigjson \
+             "$PROBE" >/dev/null 2>&1; then
+          echo "$PROBE is published; leaving the manifest alone"
+          exit 0
+        fi
+
+        echo "$PROBE is not in the registry — retargeting to the tenant repo"
+        BEFORE=$(grep -c "$UNPUBLISHED" /shared/operator.yaml)
+        sed -i "s|${UNPUBLISHED}|${TENANT}|g" /shared/operator.yaml
+        echo "retargeted ${BEFORE} image references from ${UNPUBLISHED} to ${TENANT}"
+        echo "digests are unchanged, so these are the same images the chart names"
+
+    # ------------------------------------------------------------- install -------
+    - name: install-operator
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        - name: quay-credentials
+          mountPath: /quay-credentials
+          readOnly: true
+      env:
+        - name: KUBECONFIG
+          value: /shared/kubeconfig
+        - name: NAMESPACE
+          value: $(params.namespace)
+        - name: INSTALL_TIMEOUT
+          value: $(params.installTimeout)
+        - name: MANIFEST
+          value: /shared/operator.yaml
+        - name: TASK_LOG_NAME
+          value: install-operator
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipelineRunName)
+        - name: QUAY_REPO
+          value: $(params.quayRepo)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        if grep -q . /shared/failed 2>/dev/null; then
+          echo "skipping install — an earlier step failed"
+          exit 0
+        fi
+        /usr/local/bin/run-and-save-logs.sh /usr/local/bin/install-operator-helm.sh || {
+          echo "::error::operator install failed"
+          echo "install" >> /shared/failed
+        }
+        rm -f /shared/operator.yaml
+        exit 0
+
+    # -------------------------------------------------------------- suites -------
+    - name: run-suites
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        - name: quay-credentials
+          mountPath: /quay-credentials
+          readOnly: true
+      env:
+        - name: KUBECONFIG
+          value: /shared/kubeconfig
+        - name: CI
+          value: konflux
+        # The fixtures skip OLM-only specs and look for the operator as a plain
+        # Deployment when this is set, as upstream's xks CI does.
+        - name: NON_OLM
+          value: "true"
+        - name: GINKGO_LABEL_FILTER
+          value: $(params.labelFilter)
+        - name: GINKGO_SKIP
+          value: $(params.ginkgoSkip)
+        - name: GINKGO_FOCUS_FILE
+          value: $(params.ginkgoFocusFile)
+        - name: SUITES
+          value: $(params.suites)
+        - name: TEST_REPO_URL
+          value: $(params.testRepoUrl)
+        - name: BRANCH
+          value: $(params.testRepoBranch)
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipelineRunName)
+        - name: QUAY_REPO
+          value: $(params.quayRepo)
+      computeResources:
+        requests:
+          memory: "4Gi"
+          cpu: "1000m"
+        limits:
+          memory: "8Gi"
+          cpu: "2000m"
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        if grep -q . /shared/failed 2>/dev/null; then
+          echo "skipping suites — an earlier step failed"
+          exit 0
+        fi
+        IFS=',' read -ra LIST <<< "$SUITES"
+        for s in "${LIST[@]}"; do
+          s="$(echo "$s" | xargs)"
+          [[ -z "$s" ]] && continue
+          echo "==================== $s ===================="
+          export TASK_LOG_NAME="${s%.sh}"
+          export TEST_SCRIPT="$s"
+          rm -f /tmp/task-logs/junit-results.xml
+          if /usr/local/bin/run-and-save-logs.sh /usr/local/bin/"$s"; then
+            echo "$s PASSED"
+            echo "$s pass" >> /shared/suite-results
+          else
+            rc=$?
+            echo "::warning::$s FAILED (exit $rc)"
+            echo "$s fail" >> /shared/suite-results
+            echo "suite:$s" >> /shared/failed
+          fi
+          # Parse this suite's JUnit report before the next suite overwrites it, so its
+          # result row carries test counts and failed spec names.
+          if [[ -f /tmp/task-logs/junit-results.xml ]]; then
+            python3 /usr/local/bin/parse-test-results.py /tmp/task-logs/junit-results.xml \
+              "/shared/test-results-${s%.sh}.json" >/dev/null 2>&1 \
+              || echo "::warning::could not parse the JUnit report for $s"
+          fi
+        done
+        exit 0
+
+    # ------------------------------------------------------------- publish -------
+    - name: publish-results
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        - name: deploy-key
+          mountPath: /deploy-key
+          readOnly: true
+      env:
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipelineRunName)
+        - name: PIPELINE_NAME
+          value: gitops-xks
+        - name: SHARED_DIR
+          value: /shared
+        - name: QUAY_REPO
+          value: $(params.quayRepo)
+        - name: PLATFORM
+          value: $(params.platform)
+        - name: INSTALL_METHOD
+          value: helm
+        - name: CHART
+          value: $(params.chartRef):$(params.chartVersion)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        if [[ ! -s /shared/suite-results ]]; then
+          echo "no suite results to publish"
+          exit 0
+        fi
+        # Fitted to the dashboard's existing grouping (product, operator version, platform
+        # column, variant) rather than changing it: the platform label goes where the
+        # z-stream rows put the OpenShift version, and the operator version is expressed
+        # the way a CSV name would carry it.
+        export OPENSHIFT_VERSION="$(cat /shared/platform-label 2>/dev/null || echo "${PLATFORM}-unknown")"
+        export RESOLVED_OPENSHIFT_VERSION="$OPENSHIFT_VERSION"
+        APP_VERSION="$(cat /shared/chart-app-version 2>/dev/null || true)"
+        export INSTALLED_CSV="${APP_VERSION:+openshift-gitops-operator.v${APP_VERSION}}"
+        export KUBERNETES_VERSION="$(cat /shared/kubernetes-version 2>/dev/null || true)"
+        export FIPS_ENABLED=false
+
+        while read -r script outcome; do
+          export TEST_SCRIPT="$script"
+          # publish-results.sh takes counts from /shared/test-results.json.
+          if [[ -f "/shared/test-results-${script%.sh}.json" ]]; then
+            cp "/shared/test-results-${script%.sh}.json" /shared/test-results.json
+          else
+            rm -f /shared/test-results.json
+          fi
+          if [[ "$outcome" == "pass" ]]; then
+            export AGGREGATE_STATUS="Succeeded"
+          else
+            export AGGREGATE_STATUS="Failed"
+          fi
+          # Each suite uploaded its own log artifact under this tag. It is
+          # PIPELINE_RUN_NAME-task-TASK_LOG_NAME, as run-and-save-logs.sh builds it --
+          # the "-logs" in that script names the tarball inside the artifact, not the
+          # tag. Appending it here produced a published command that always answered
+          # "manifest unknown".
+          export LOGS_ARTIFACT="${QUAY_REPO}:${PIPELINE_RUN_NAME}-task-${script%.sh}"
+          echo "publishing $script -> $AGGREGATE_STATUS"
+          /usr/local/bin/publish-results.sh || \
+            echo "::warning::could not publish result for $script"
+        done < /shared/suite-results
+        exit 0
+
+    # ------------------------------------------------------------- release -------
+    # The cluster came from a Secret and outlives the run, so releasing it means handing
+    # back the lock. What the suites left stays for debugging until the next leg's
+    # reset-cluster. A per-leg EKS or GKE cluster would be deleted here instead.
+    - name: release-cluster
+      image: $(params.testImageUrl)
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+      env:
+        - name: KUBECONFIG
+          value: /shared/kubeconfig
+        - name: LOCK_HOLDER
+          value: xks/$(context.taskRun.name)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        touch /shared/lock-released
+        if [[ ! -f /shared/lock-held ]]; then
+          echo "no cluster lock to release"
+          exit 0
+        fi
+        . /shared/xks-lock.sh
+        if CUR=$(lock_get) && [[ "$(jq -r '.spec.holderIdentity // ""' <<<"$CUR")" == "$LOCK_HOLDER" ]] &&
+           jq '.spec.holderIdentity = ""' <<<"$CUR" | lock_put; then
+          echo "cluster lock released"
+        else
+          echo "::warning::could not release the cluster lock; it runs out by itself within 10 minutes"
+        fi
+        exit 0
+
+    # ------------------------------------------------------------- verdict -------
+    - name: verdict
+      image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        printf '%s' "$(cat /shared/cluster-name 2>/dev/null || echo unknown)" \
+          > "$(results.clusterName.path)"
+        echo "--- suites ---"
+        cat /shared/suite-results 2>/dev/null || echo "(none ran)"
+        if [[ -s /shared/failed ]]; then
+          printf 'fail' > "$(results.verdict.path)"
+          echo "--- failures ---"
+          cat /shared/failed
+          echo "::error::leg failed"
+          exit 1
+        fi
+        printf 'pass' > "$(results.verdict.path)"
+        echo "leg passed"

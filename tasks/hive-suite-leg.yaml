@@ -14,14 +14,20 @@
 # release step must run even when everything before it went wrong — otherwise a failed
 # leg leaks a cluster until its ClusterClaim lifetime expires. The verdict step at the end
 # is what actually fails the leg.
+#
+# The cluster can also be a HyperShift hosted cluster instead of a Hive one
+# (clusterSource=hcp, see hive-ops components/hcp-slots), or an OpenShift Dedicated cluster created
+# through OCM in our own AWS account (clusterSource=osd, CCS). Only the claim and release
+# steps differ; install, upgrade, suites and publishing run the same on all three.
 apiVersion: tekton.dev/v1
 kind: Task
 metadata:
   name: hive-suite-leg
 spec:
   description: |
-    Claims a cluster from a Hive ClusterPool, installs the GitOps operator from the
-    catalog under test, runs the given suites on it, publishes results, releases it.
+    Claims a cluster from a Hive ClusterPool (or creates a hosted cluster in a HyperShift
+    slot), installs the GitOps operator from the catalog under test, runs the given suites
+    on it, publishes results, releases it.
   params:
     - name: suites
       type: string
@@ -51,8 +57,9 @@ spec:
     - name: minWorkers
       type: string
       description: >-
-        Ready worker nodes the cluster must have before anything is installed on it. The
-        pools install three; "0" turns the check off.
+        Ready worker nodes a pool cluster must have before anything is installed on it. The
+        pools install three; "0" turns the check off. For clusterSource hcp and osd the
+        number of workers asked for is used instead.
       default: "3"
     - name: openshiftVersion
       type: string
@@ -69,6 +76,22 @@ spec:
     - name: installTimeout
       type: string
       default: 25m
+    - name: argocdVersion
+      type: string
+      default: ""
+      description: >-
+        Override the Argo CD version the argocd-e2e leg deploys and takes its suite from.
+        Empty (the default) keeps the leg's own behaviour -- ask the installed
+        argocd-server and use what it reports.
+
+        Needed because a z-stream can ship an Argo CD patch version upstream has no tag
+        for: GitOps 1.21.5 ships v3.4.10 while upstream's newest 3.4.x tag is v3.4.9.
+        The leg fetches both install.yaml and the suite from
+        raw.githubusercontent.com/argoproj/argo-cd/<version>, so an untagged version 404s
+        and the leg cannot run at all. Setting the nearest upstream ancestor tests the
+        real downstream server image against that ancestor's manifests and specs -- a
+        genuine mismatch, so say so in the launcher rather than leaving it implicit.
+
     - name: testRepoUrl
       type: string
       default: https://github.com/redhat-developer/gitops-operator.git
@@ -83,14 +106,66 @@ spec:
       default: https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines
     - name: catalogRevision
       type: string
-      default: konflux-integration
-    # The FBC image to install the operator from -- the Snapshot's own catalog component,
-    # not the catalog git repo above. Empty makes install-operator fall back to the
-    # floating catalog:v<ocp> tag, which is the last build pushed from main rather than
-    # the change under test; it says so loudly when it does.
+      default: main
+    - name: fipsExpected
+      type: string
+      default: ""
+      description: >-
+        "true" or "false" to assert the claimed cluster's FIPS mode matches, or empty to
+        only record it. A leg that expected FIPS and got a non-FIPS cluster (or the reverse)
+        fails before installing anything, because its results would otherwise be published
+        under the wrong mode.
+    - name: clusterSource
+      type: string
+      default: hive
+      description: >-
+        Where the leg's cluster comes from. "hive" claims one from poolName. "hcp" takes a
+        free HyperShift slot on the hub (hive-ops components/hcp-slots) and creates a hosted cluster
+        in it with openshiftVersion and fipsExpected; hubSecretRef must then be the
+        hcp-slot-claimer credential, and poolName/poolNamespace are not used. "osd" creates
+        an OpenShift Dedicated (CCS) cluster through OCM with openshiftVersion (newest
+        stable z) and fipsExpected; hubSecretRef must then be the OCM credential secret
+        (keys OCM_CLIENT_ID, OCM_CLIENT_SECRET, OCM_AWS_ACCOUNT_ID, OCM_AWS_KEY_ID,
+        OCM_AWS_SECRET_KEY), and poolName/poolNamespace are not used.
+    - name: osdRegion
+      type: string
+      default: us-east-1
+      description: AWS region for an OSD cluster (clusterSource=osd).
+    - name: osdWorkers
+      type: string
+      default: "3"
+      description: Compute nodes for an OSD cluster (clusterSource=osd).
+    - name: osdInstanceType
+      type: string
+      default: m5.xlarge
+      description: Compute instance type for an OSD cluster (clusterSource=osd).
+    - name: hcpWorkers
+      type: string
+      default: "3"
+      description: Worker nodes for a hosted cluster (clusterSource=hcp).
+    - name: hcpInstanceType
+      type: string
+      default: m6i.xlarge
+      description: Worker instance type for a hosted cluster (clusterSource=hcp).
+    # The FBC image to install the operator from. catalogImage wins; without either,
+    # install-operator falls back to the floating catalog:v<ocp> tag, which is the last
+    # build pushed from main rather than the change under test, and says so in its log.
     - name: catalogImage
       type: string
       default: ""
+      description: Catalog image to install from, by digest.
+    - name: snapshotCatalogImage
+      type: string
+      default: ""
+      description: >-
+        The catalog image of the Konflux Snapshot under test, used when catalogImage is empty.
+    - name: parallelProcs
+      type: string
+      default: ""
+      description: >-
+        Ginkgo processes for run-parallel-tests.sh only; empty keeps the script's own
+        default (4). The other suites never see it: the sequential shards read the same
+        PROCS variable and must stay at 1.
   results:
     - name: verdict
       description: '"pass" or "fail" for this leg.'
@@ -119,10 +194,23 @@ spec:
         secretName: catalog-results-deploy-key
         optional: true
         defaultMode: 0400
+    # Read-only GitHub token for the private rh-gitops-midstream/argo-cd, key `token`. Only
+    # run-argocd-e2e-standalone.sh uses it, and only when the Argo CD under test has no
+    # upstream tag. The script keeps it in this step: the test pod on the cluster under test gets the
+    # checkout, not the token. Optional, so legs run without it.
+    - name: github-read
+      secret:
+        secretName: argocd-midstream-read
+        optional: true
+        defaultMode: 0400
   steps:
     # ---------------------------------------------------------------- claim ------
     - name: claim-cluster
-      image: registry.redhat.io/openshift4/ose-cli:latest
+      # registry.redhat.io stopped serving :latest for this repo ("This repository does not
+      # use the \"latest\" tag..."), which failed every leg at the first step on 2026-09-24.
+      # This step needs oc and jq and nothing else, and the image the pipeline builds for
+      # its own suites has both -- one fewer registry to depend on.
+      image: $(params.testImageUrl)
       volumeMounts:
         - name: shared
           mountPath: /shared
@@ -141,10 +229,47 @@ spec:
           value: $(params.pipelineRunName)
         - name: MIN_WORKERS
           value: $(params.minWorkers)
+        - name: FIPS_EXPECTED
+          value: $(params.fipsExpected)
+        - name: CLUSTER_SOURCE
+          value: $(params.clusterSource)
+        - name: OPENSHIFT_VERSION
+          value: $(params.openshiftVersion)
+        - name: HCP_WORKERS
+          value: $(params.hcpWorkers)
+        - name: HCP_INSTANCE_TYPE
+          value: $(params.hcpInstanceType)
+        - name: OSD_REGION
+          value: $(params.osdRegion)
+        - name: OSD_WORKERS
+          value: $(params.osdWorkers)
+        - name: OSD_INSTANCE_TYPE
+          value: $(params.osdInstanceType)
+        - name: CATALOG_URL
+          value: $(params.catalogUrl)
+        - name: CATALOG_REVISION
+          value: $(params.catalogRevision)
       script: |
         #!/bin/bash
         set -uo pipefail
         export KUBECONFIG=/hub/kubeconfig
+
+        # save_cluster_login USER IDP < password: where run-ui-e2e-tests.sh finds the console
+        # login (CLUSTER_LOGIN_DIR). The password comes on stdin so it never sits in argv.
+        # Best effort: without it only the UI suite fails, and says why.
+        save_cluster_login() {
+          local d=/shared/cluster-login pw
+          pw=$(cat)
+          if [[ -z "$pw" ]]; then
+            echo "::warning::no console password for this cluster; the UI suite cannot log in"
+            return 0
+          fi
+          mkdir -m 700 "$d" 2>/dev/null || true
+          ( umask 077
+            printf '%s' "$1" > "$d/username"
+            printf '%s' "$2" > "$d/idp"
+            printf '%s' "$pw" > "$d/password" )
+        }
         : > /shared/failed
 
         # Deterministic but unique per leg. The suite list is the only thing that
@@ -156,6 +281,315 @@ spec:
         echo "leg suites : $SUITES"
         echo "claim name : $CLAIM"
 
+        if [[ "$CLUSTER_SOURCE" == hcp ]]; then
+        # ------------------------------------------------- HyperShift slot -------
+        # A slot is a pre-built AWS network on the hub (hive-ops components/hcp-slots). Taking one
+        # is creating its Lease: creation is atomic, so two legs can never hold the same
+        # slot. The Lease carries the lifetime; hcp-slot-reaper frees the slot if this leg
+        # dies without releasing it, as a ClusterClaim's lifetime does for Hive.
+        NS=hcp-slots
+
+        # Same release the Hive pools install for this version: the newest ClusterImageSet
+        # named openshift-v<version>.<z>, skipping the -multi/-arm64 ones.
+        REL=$(oc get clusterimagesets.hive.openshift.io -o json | jq -r --arg v "$OPENSHIFT_VERSION" '
+                [.items[] | .metadata.name as $n
+                 | select($n | test("^openshift-v" + ($v | gsub("\\."; "\\.")) + "\\.[0-9]+$"))
+                 | {z: ($n | split(".") | last | tonumber), image: .spec.releaseImage}]
+                | sort_by(.z) | last | .image // empty')
+        if [[ -z "$REL" ]]; then
+          echo "::error::no ClusterImageSet for OpenShift $OPENSHIFT_VERSION on the hub"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        if [[ "$FIPS_EXPECTED" == true ]]; then FIPS=true; else FIPS=false; fi
+        echo "release    : $REL (FIPS=$FIPS, $HCP_WORKERS x $HCP_INSTANCE_TYPE)"
+
+        # "6h", "90m", "6h30m" -> seconds, for leaseDurationSeconds.
+        LIFETIME_S=0
+        [[ "$LIFETIME" =~ ([0-9]+)h ]] && LIFETIME_S=$(( LIFETIME_S + BASH_REMATCH[1] * 3600 ))
+        [[ "$LIFETIME" =~ ([0-9]+)m ]] && LIFETIME_S=$(( LIFETIME_S + BASH_REMATCH[1] * 60 ))
+        (( LIFETIME_S > 0 )) || LIFETIME_S=21600
+
+        # Up to 100m, as the Hive claim waits: every slot can be busy with another run.
+        SLOT=""
+        for i in $(seq 1 200); do
+          for s in $(oc get configmap -n "$NS" -l hive-ops/hcp-slot \
+                       -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort -V); do
+            if cat <<EOF | oc create -f - >/dev/null 2>&1; then SLOT=$s; break; fi
+        apiVersion: coordination.k8s.io/v1
+        kind: Lease
+        metadata:
+          name: ${s}
+          namespace: ${NS}
+          labels:
+            hive-ops/hcp-slot: "${s}"
+            hive-ops/pipelinerun: "${PIPELINE_RUN}"
+        spec:
+          holderIdentity: "${CLAIM}"
+          acquireTime: "$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)"
+          leaseDurationSeconds: ${LIFETIME_S}
+        EOF
+          done
+          [[ -n "$SLOT" ]] && break
+          (( i % 10 == 1 )) && echo "  all slots busy: $(oc get leases -n "$NS" -l hive-ops/hcp-slot -o jsonpath='{range .items[*]}{.metadata.name}={.spec.holderIdentity} {end}')"
+          sleep 30
+        done
+        if [[ -z "$SLOT" ]]; then
+          echo "::error::no HyperShift slot free within 100m"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        # Release looks for this file; with it present the release step deletes the
+        # hosted cluster and the Lease instead of a ClusterClaim.
+        printf '%s' "$SLOT" > /shared/hcp-slot
+        printf 'hcp-%s' "$SLOT" > /shared/cluster-name
+        printf '%s' "$FIPS" > /shared/fips-enabled
+        echo "took $SLOT"
+
+        # The previous holder deletes its HostedCluster without waiting, so it can still
+        # be tearing down. One left without a deletion in progress means a release failed;
+        # the slot is ours now, so remove it.
+        if oc get hostedcluster.hypershift.openshift.io "$SLOT" -n "$NS" >/dev/null 2>&1; then
+          if [[ -z "$(oc get hostedcluster.hypershift.openshift.io "$SLOT" -n "$NS" -o jsonpath='{.metadata.deletionTimestamp}')" ]]; then
+            echo "removing a HostedCluster $SLOT that a previous holder left behind"
+            oc delete nodepool.hypershift.openshift.io "$SLOT" -n "$NS" --ignore-not-found --wait=false
+            oc delete hostedcluster.hypershift.openshift.io "$SLOT" -n "$NS" --wait=false
+          fi
+          echo "waiting for the previous $SLOT to finish deleting"
+          if ! oc wait hostedcluster.hypershift.openshift.io "$SLOT" -n "$NS" --for=delete --timeout=30m; then
+            echo "::error::previous HostedCluster $SLOT did not finish deleting in 30m"
+            echo "claim" >> /shared/failed
+            exit 0
+          fi
+        fi
+
+        # The Konflux image mirrors, as the Hive pools have them (hive-ops components/hcp-slots/
+        # image-mirrors.yaml): a pre-release catalog's bundle is only reachable through
+        # them, and a guest ignores mirror objects created inside it.
+        MIRRORS=$(oc get configmap hcp-image-mirrors -n "$NS" -o jsonpath='{.data.imageContentSources\.json}')
+        if ! printf '%s' "$MIRRORS" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1; then
+          echo "::error::ConfigMap $NS/hcp-image-mirrors is missing or empty; a pre-release build could not be pulled"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+
+        # nodeSelector: the control plane must run on the hub's HCP nodes
+        # (hive-ops components/hcp-nodes). HyperShift only prefers them, and a pod that can fall
+        # back to an ordinary worker never makes the autoscaler add one.
+        # cleanup-cloud-resources: without it, deleting the HostedCluster leaves the
+        # guest's AWS load balancers (the router's Classic ELB) and their security
+        # groups behind. `hypershift destroy` sets it; our releases are plain deletes.
+        # 25 leaked ELBs filled the account's quota of 40 on 2026-12-02.
+        oc get configmap "$SLOT" -n "$NS" -o jsonpath='{.data.hostedcluster\.json}' \
+          | jq --arg rel "$REL" --argjson fips "$FIPS" --arg pr "$PIPELINE_RUN" --argjson ics "$MIRRORS" '
+              del(.status, .metadata.creationTimestamp)
+              | .spec.release.image = $rel | .spec.fips = $fips
+              | .spec.imageContentSources = $ics
+              | .spec.nodeSelector = {"hypershift.openshift.io/control-plane": "true"}
+              | .metadata.annotations["hypershift.openshift.io/cleanup-cloud-resources"] = "true"
+              | .metadata.labels["hive-ops/pipelinerun"] = $pr' \
+          | oc create -f - \
+        && oc get configmap "$SLOT" -n "$NS" -o jsonpath='{.data.nodepool\.json}' \
+          | jq --arg rel "$REL" --argjson n "$HCP_WORKERS" --arg it "$HCP_INSTANCE_TYPE" --arg pr "$PIPELINE_RUN" --arg slot "$SLOT" '
+              del(.status, .metadata.creationTimestamp)
+              | .metadata.name = $slot
+              | .spec.release.image = $rel | .spec.replicas = $n
+              | .spec.platform.aws.instanceType = $it
+              | .metadata.labels["hive-ops/pipelinerun"] = $pr' \
+          | oc create -f -
+        if [[ $? -ne 0 ]]; then
+          echo "::error::could not create the hosted cluster in $SLOT"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+
+        # hcp names the rendered NodePool after its zone (slot-1-us-east-2a); it is
+        # created as just slot-N above, so the release step and the reaper can find a
+        # slot's NodePool and HostedCluster under the same name.
+        #
+        # Control plane first (pods on the hub), then the workers (EC2 in the slot).
+        hc_diag() {
+          oc get hostedcluster.hypershift.openshift.io "$SLOT" -n "$NS" \
+            -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' || true
+          oc get nodepool.hypershift.openshift.io "$SLOT" -n "$NS" \
+            -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' || true
+        }
+        START=$(date +%s)
+        if ! oc wait hostedcluster.hypershift.openshift.io "$SLOT" -n "$NS" --for=condition=Available=True --timeout=30m; then
+          echo "::error::hosted control plane in $SLOT not Available within 30m"
+          hc_diag
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        echo "control plane Available after $(( ($(date +%s) - START) / 60 ))m"
+        if ! oc wait nodepool.hypershift.openshift.io "$SLOT" -n "$NS" \
+               --for=jsonpath='{.status.replicas}'="$HCP_WORKERS" --timeout=30m; then
+          echo "::error::$SLOT did not get $HCP_WORKERS ready workers within 30m"
+          hc_diag
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        echo "workers ready after $(( ($(date +%s) - START) / 60 ))m"
+
+        oc extract "secret/$SLOT-admin-kubeconfig" -n "$NS" --keys=kubeconfig --to=- > /shared/kubeconfig
+        chmod 600 /shared/kubeconfig
+        # The console login for the UI suite (run-ui-e2e-tests.sh): kubeadmin's password,
+        # which HyperShift keeps on the hub. Never printed; the log bundles are built from
+        # /tmp/task-logs, not /shared.
+        save_cluster_login kubeadmin kube:admin \
+          < <(oc extract "secret/$SLOT-kubeadmin-password" -n "$NS" --keys=password --to=- 2>/dev/null)
+        KUBECONFIG=/shared/kubeconfig oc config set-context --current --namespace=default >/dev/null
+        echo "claimed $SLOT ($(KUBECONFIG=/shared/kubeconfig oc whoami --show-server))"
+
+        elif [[ "$CLUSTER_SOURCE" == osd ]]; then
+        # ------------------------------------------------- OSD (CCS) via OCM -------
+        # hubSecretRef is the OCM credential secret here, mounted at /hub: an OCM service
+        # account, and a key of the AWS account the cluster is created in.
+        # No mounted secret value is ever echoed or put on a command line: they go to curl
+        # on stdin, built by jq from the mounted files.
+        for k in OCM_CLIENT_ID OCM_CLIENT_SECRET OCM_AWS_ACCOUNT_ID OCM_AWS_KEY_ID OCM_AWS_SECRET_KEY; do
+          if [[ ! -s /hub/$k ]]; then
+            echo "::error::/hub/$k is missing: for clusterSource=osd, hubSecretRef must be the OCM credential secret"
+            echo "claim" >> /shared/failed
+            exit 0
+          fi
+        done
+        OCM=https://api.openshift.com/api/clusters_mgmt/v1
+        # Service-account tokens last 15 minutes and the install takes about 40, so every
+        # call fetches a fresh one rather than tracking expiry.
+        ocm_token() {
+          jq -jn --rawfile id /hub/OCM_CLIENT_ID --rawfile s /hub/OCM_CLIENT_SECRET \
+            '"grant_type=client_credentials&client_id=\($id | rtrimstr("\n") | @uri)&client_secret=\($s | rtrimstr("\n") | @uri)"' \
+          | curl -sS --fail -X POST --data-binary @- \
+              https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token \
+          | jq -r '.access_token // empty'
+        }
+        ocm() {
+          local t; t=$(ocm_token </dev/null)
+          [[ -n "$t" ]] || { echo '{"kind":"Error","reason":"could not get an OCM token"}'; return 1; }
+          curl -sS -H "Authorization: Bearer $t" -H 'Content-Type: application/json' "$@"
+        }
+
+        # Newest stable z of the requested minor that OCM offers for OSD.
+        VER=$(ocm -G "$OCM/versions" --data-urlencode size=200 \
+                --data-urlencode "search=id like 'openshift-v${OPENSHIFT_VERSION}.%' and enabled = 'true' and channel_group = 'stable'" \
+              | jq -r '[.items[]? | {id, z: (.raw_id | split(".")[2] | tonumber? // -1)}] | sort_by(.z) | last | .id // empty')
+        if [[ -z "$VER" ]]; then
+          echo "::error::OCM offers no stable OpenShift $OPENSHIFT_VERSION for OSD"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        if [[ "$FIPS_EXPECTED" == true ]]; then FIPS=true; else FIPS=false; fi
+
+        # OCM caps OSD cluster names at 15 characters and wants a leading letter. The run
+        # hash makes every cluster of one PipelineRun share a prefix, which is how the
+        # pipeline's finally task finds the ones a killed leg left behind, and the name
+        # pattern is one of the checks hive-ops components/pipeline-runner/osd-reaper-cronjob.yaml
+        # makes before deleting anything.
+        #
+        # There is no lifetime on the cluster itself: OCM refuses expiration_timestamp for
+        # this account ("Setting expiration timestamp is disabled", 2026-12-14). The
+        # release step below, the pipeline's finally task and the reaper are the backstops.
+        OSD_NAME="gq$(printf '%s' "$PIPELINE_RUN" | md5sum | cut -c1-6)-$SLUG"
+        echo "osd cluster: $OSD_NAME, $VER, $OSD_REGION, $OSD_WORKERS x $OSD_INSTANCE_TYPE, FIPS=$FIPS"
+
+        RESP=$(jq -n --arg name "$OSD_NAME" --arg ver "$VER" --arg region "$OSD_REGION" \
+                 --argjson n "$OSD_WORKERS" --arg it "$OSD_INSTANCE_TYPE" --argjson fips "$FIPS" \
+                 --rawfile acct /hub/OCM_AWS_ACCOUNT_ID --rawfile kid /hub/OCM_AWS_KEY_ID --rawfile sk /hub/OCM_AWS_SECRET_KEY '
+                 {name: $name, product: {id: "osd"}, ccs: {enabled: true}, billing_model: "standard",
+                  aws: {account_id: ($acct | rtrimstr("\n")), access_key_id: ($kid | rtrimstr("\n")),
+                        secret_access_key: ($sk | rtrimstr("\n"))},
+                  region: {id: $region}, multi_az: false, version: {id: $ver},
+                  nodes: {compute: $n, compute_machine_type: {id: $it}},
+                  fips: $fips}' \
+               | ocm -X POST --data-binary @- "$OCM/clusters")
+        OSD_ID=$(jq -r 'select(.kind == "Cluster") | .id // empty' <<<"$RESP" 2>/dev/null)
+        if [[ -z "$OSD_ID" ]]; then
+          echo "::error::OCM did not create the cluster: $(jq -r '"\(.reason // .) \(.details // "" | tostring)"' <<<"$RESP" 2>/dev/null | head -c 600)"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        # Release looks for this file; with it present the release step deletes the
+        # cluster through OCM instead of a ClusterClaim.
+        printf '%s' "$OSD_ID" > /shared/osd-cluster-id
+        printf 'osd-%s' "$OSD_NAME" > /shared/cluster-name
+        echo "created OSD cluster $OSD_ID"
+
+        # About 40 minutes for a single-AZ CCS install.
+        START=$(date +%s); STATE=""
+        for i in $(seq 1 180); do
+          C=$(ocm "$OCM/clusters/$OSD_ID")
+          STATE=$(jq -r '.state // empty' <<<"$C")
+          [[ "$STATE" == ready || "$STATE" == error || "$STATE" == uninstalling ]] && break
+          (( i % 10 == 1 )) && echo "  [$(( ($(date +%s) - START) / 60 ))m] state=$STATE $(jq -r '.status.description // empty' <<<"$C")"
+          sleep 30
+        done
+        if [[ "$STATE" != ready ]]; then
+          echo "::error::OSD cluster $OSD_ID is '$STATE' after $(( ($(date +%s) - START) / 60 ))m: $(jq -r '.status.provision_error_message // .status.description // empty' <<<"$C")"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        API=$(jq -r '.api.url' <<<"$C")
+        echo "cluster ready after $(( ($(date +%s) - START) / 60 ))m ($API)"
+
+        # Cluster admin: an htpasswd user in cluster-admins (allowed on CCS clusters). The
+        # password is random, never printed, and dies with the cluster.
+        PW="$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-24)Aa1"
+        jq -n --rawfile p <(printf '%s' "$PW") '{type: "HTPasswdIdentityProvider", name: "gitops-ci",
+                mapping_method: "claim", htpasswd: {users: {items: [{username: "gitops-ci", password: $p}]}}}' \
+          | ocm -X POST --data-binary @- "$OCM/clusters/$OSD_ID/identity_providers" \
+          | jq -e '.kind == "IdentityProvider"' >/dev/null \
+        && jq -n '{id: "gitops-ci"}' \
+          | ocm -X POST --data-binary @- "$OCM/clusters/$OSD_ID/groups/cluster-admins/users" \
+          | jq -e '.kind == "User"' >/dev/null
+        if [[ $? -ne 0 ]]; then
+          echo "::error::could not add a cluster-admin user to $OSD_ID"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        # The OAuth server picks the new identity provider up after a rollout.
+        : > /shared/kubeconfig; chmod 600 /shared/kubeconfig
+        LOGGED_IN=no
+        for i in $(seq 1 40); do
+          if KUBECONFIG=/shared/kubeconfig oc login "$API" -u gitops-ci -p "$PW" \
+               --insecure-skip-tls-verify=true >/dev/null 2>&1 \
+             && KUBECONFIG=/shared/kubeconfig oc auth can-i '*' '*' --all-namespaces >/dev/null 2>&1; then
+            LOGGED_IN=yes; break
+          fi
+          sleep 30
+        done
+        # The same user logs in to the console for the UI suite.
+        [[ "$LOGGED_IN" == yes ]] && save_cluster_login gitops-ci gitops-ci < <(printf '%s' "$PW")
+        unset PW
+        if [[ "$LOGGED_IN" != yes ]]; then
+          echo "::error::could not log in to $API as a cluster admin within 20m"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        KUBECONFIG=/shared/kubeconfig oc config set-context --current --namespace=default >/dev/null
+
+        # The Konflux image mirrors. A Hive pool has them in its install-config and a hosted
+        # cluster in its HostedCluster; an OSD cluster has neither, and a pre-release
+        # bundle's registry.redhat.io references only resolve through them. The catalog
+        # repo keeps the list current (.tekton/images-mirror-set.yaml).
+        IDMS_URL="${CATALOG_URL%.git}/raw/${CATALOG_REVISION}/.tekton/images-mirror-set.yaml"
+        if ! curl -fsSL "$IDMS_URL" -o /shared/images-mirror-set.yaml \
+           || ! KUBECONFIG=/shared/kubeconfig oc apply -f /shared/images-mirror-set.yaml; then
+          echo "::error::could not apply the image mirrors from $IDMS_URL"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        # The MachineConfig operator renders the mirrors onto every node.
+        sleep 60
+        if ! KUBECONFIG=/shared/kubeconfig oc wait mcp --all --for=condition=Updated=True --timeout=45m; then
+          echo "::error::nodes did not pick up the image mirrors within 45m"
+          echo "claim" >> /shared/failed
+          exit 0
+        fi
+        echo "claimed $OSD_ID ($API)"
+
+        else
+        # ---------------------------------------------------------- Hive pool -------
         cat <<EOF | oc apply -f -
         apiVersion: hive.openshift.io/v1
         kind: ClusterClaim
@@ -171,14 +605,18 @@ spec:
             - kind: ServiceAccount
               name: konflux-pool-claimer
               namespace: ${POOL_NAMESPACE}
+            # gitops-qe may read this cluster's kubeconfig, to debug a run while it is
+            # going (hive-ops components/hub-access/rbac.yaml). Not every org member: the
+            # developers team can log in to the hub but gets no admin on test clusters.
+            - kind: Group
+              apiGroup: rbac.authorization.k8s.io
+              name: gitops-qe
         EOF
 
-        # 100 minutes: longer than two installs, on purpose. A claim that finds no ready
-        # cluster is not refused -- it stays Pending while the pool installs a cluster for
-        # it, and a full IPI install here is about 45 minutes. The pools keep no cluster
-        # waiting, so every claim waits for one. At the old 45m a claim timed out just as
-        # its cluster arrived; at 75m it survived one install but not a failed attempt
-        # (quota, capacity) followed by Hive's retry, about 90m in all. A claim queued
+        # 100 minutes: longer than two installs, on purpose. The pools keep no cluster
+        # waiting, so every claim stays Pending while one is installed, about 45 minutes. At
+        # 45m a claim timed out just as its cluster arrived; at 75m it survived one install
+        # but not a failed attempt followed by Hive's retry, about 90m in all. A claim queued
         # behind another leg on a full pool still times out: it waits for that whole leg.
         if ! oc wait clusterclaims.hive.openshift.io "$CLAIM" -n "$POOL_NAMESPACE" \
                --for=condition=Pending=False --timeout=100m; then
@@ -209,10 +647,19 @@ spec:
                    -o jsonpath='{.spec.clusterMetadata.adminKubeconfigSecretRef.name}')
         oc extract "secret/$SECRET" -n "$CLUSTER_NS" --keys=kubeconfig --to=- > /shared/kubeconfig
         chmod 600 /shared/kubeconfig
+        # The console login for the UI suite: Hive's copy of the kubeadmin password, readable
+        # by claim subjects (hive-cluster-pool-admin) in the cluster's namespace.
+        PW_SECRET=$(oc get clusterdeployment "$CD" -n "$CLUSTER_NS" \
+                      -o jsonpath='{.spec.clusterMetadata.adminPasswordSecretRef.name}')
+        if [[ -n "$PW_SECRET" ]]; then
+          save_cluster_login kubeadmin kube:admin \
+            < <(oc extract "secret/$PW_SECRET" -n "$CLUSTER_NS" --keys=password --to=- 2>/dev/null)
+        fi
         # Hive's kubeconfig sets no namespace; without one, oc falls back to the pod's
         # ServiceAccount namespace, which does not exist on the spoke.
         KUBECONFIG=/shared/kubeconfig oc config set-context --current --namespace=default >/dev/null
         echo "claimed $CD ($(KUBECONFIG=/shared/kubeconfig oc whoami --show-server))"
+        fi
 
         # powerState: Running is Hive's view — the EC2 instances are up. It is not the
         # same as the cluster being ready to install an operator on. A pool cluster that
@@ -240,13 +687,14 @@ spec:
         # So: check the APIServices, and then prove the thing we actually need by listing
         # packagemanifests. The functional probe is the one that matters — an APIService
         # can report Available a moment before it serves.
-        # 30 minutes, not 15. A claim that lands on a hibernated standby pays the resume
-        # and then waits for the cluster to settle, and OLM's package server is among the
-        # last things to come back. On 2026-10-11 a pool-3 claim spent the whole 15m
-        # reporting "OLM package server not serving packagemanifests" with every
-        # ClusterOperator Available and every APIService healthy -- the cluster was fine,
-        # the budget was not. Against a claim lifetime of hours this costs nothing when
-        # the cluster is warm, because the loop breaks as soon as the probe answers.
+        #
+        # 30 minutes, not 15: a cluster that was hibernating pays the resume first, and OLM's
+        # package server is among the last things to come back. On 2026-10-11 a healthy
+        # cluster spent the whole 15m on that alone. A warm cluster passes at once.
+        case "$CLUSTER_SOURCE" in
+          hcp) MIN_WORKERS=$HCP_WORKERS ;;
+          osd) MIN_WORKERS=$OSD_WORKERS ;;
+        esac
         echo "--- waiting for the cluster to actually be ready to install onto ---"
         export KUBECONFIG=/shared/kubeconfig
         READY=no
@@ -283,23 +731,14 @@ spec:
             WHY="OLM package server not serving packagemanifests"
           fi
 
-          # 4. Enough workers. The installer does not wait for every worker, and a
-          #    Machine whose instance never appeared is marked Failed and never retried,
-          #    so a pool cluster can be handed out a worker short with every operator
-          #    Available. On 2026-10-12 both release runs landed on two-worker clusters
-          #    and lost every spec that spreads three replicas (redis HA: 1-065, 1-069,
-          #    1-118, 1-071, 1-107, 1-020) to
-          #      0/5 nodes are available: 2 node(s) didn't match pod anti-affinity rules
-          #    which reads as a product failure and is not one. Waiting here gives a
-          #    replacement Machine time to join; if none does, fail the leg at claim
-          #    with the real reason instead of running hours of suites on a cluster that
-          #    cannot pass them.
+          # 4. Enough workers. The installer does not wait for every worker, and a Machine
+          #    whose instance never appeared is marked Failed and never retried, so a pool
+          #    cluster can be handed out a worker short with every operator Available. On
+          #    2026-10-12 two release runs lost every spec that spreads three replicas
+          #    (Redis HA) that way, which reads as a product failure and is not one. Waiting
+          #    gives a replacement Machine time to join; if none does, fail here with the
+          #    real reason. "Ready,SchedulingDisabled" counts; "NotReady" does not.
           if [[ -z "$WHY" && "$MIN_WORKERS" -gt 0 ]]; then
-            # Counted from the STATUS column with grep, not from JSON with jq: this
-            # step's image (ose-cli) has no jq. The first version of this check piped
-            # to jq, got nothing back, and reported "0 of 3 worker nodes Ready" for 30
-            # minutes on two clusters that each had three (run ...-ocp422-b5npm,
-            # 2026-10-12). "Ready,SchedulingDisabled" counts; "NotReady" does not.
             W=$(oc get nodes -l node-role.kubernetes.io/worker --no-headers 2>/dev/null \
                  | grep -cE '^[^ ]+ +Ready( |,|$)')
             [[ "${W:-0}" -lt "$MIN_WORKERS" ]] && WHY="${W:-0} of $MIN_WORKERS worker nodes Ready"
@@ -315,7 +754,43 @@ spec:
           echo "claim" >> /shared/failed
           exit 0
         fi
-        echo "cluster ready — operators settled, OLM package server serving, workers present"
+        echo "cluster ready — operators settled and OLM package server serving"
+
+        # Record whether the claimed cluster is actually in FIPS mode, read from the cluster
+        # rather than inferred from which pool was asked for. publish-results.sh writes it
+        # into every result row as fipsEnabled; before this, rows from a FIPS pool were
+        # indistinguishable from non-FIPS ones. install-config is authoritative (fips is
+        # install-time only); the 99-worker-fips MachineConfig the installer creates is the
+        # fallback if cluster-config-v1 is unreadable.
+        #
+        # A hosted cluster has neither: no install-config, and MachineConfig is not served
+        # inside it. Its equivalent of install-config is the HostedCluster's spec.fips on
+        # the hub, read back here rather than taken from what the claim asked for.
+        if [[ -s /shared/hcp-slot ]]; then
+          F=$(oc get hostedcluster.hypershift.openshift.io "$(cat /shared/hcp-slot)" -n hcp-slots -o jsonpath='{.spec.fips}' 2>/dev/null)
+          case "$F" in true) IC="fips: true" ;; false|"") IC="fips: false" ;; esac
+          export KUBECONFIG=/shared/kubeconfig
+        else
+          export KUBECONFIG=/shared/kubeconfig
+          IC=$(oc get configmap cluster-config-v1 -n kube-system -o jsonpath='{.data.install-config}' 2>/dev/null || true)
+        fi
+        if [[ -n "$IC" ]]; then
+          if grep -qE '^fips:[[:space:]]*true[[:space:]]*$' <<<"$IC"; then FIPS=true; else FIPS=false; fi
+        elif oc get machineconfig 99-worker-fips >/dev/null 2>&1; then
+          FIPS=true
+        elif oc get machineconfig >/dev/null 2>&1; then
+          FIPS=false
+        else
+          FIPS=unknown
+        fi
+        export KUBECONFIG=/hub/kubeconfig
+        printf '%s' "$FIPS" > /shared/fips-enabled
+        echo "cluster FIPS mode: $FIPS"
+        if [[ -n "$FIPS_EXPECTED" && "$FIPS_EXPECTED" != "$FIPS" ]]; then
+          echo "::error::expected FIPS=$FIPS_EXPECTED from ${CLUSTER_SOURCE/hive/pool $POOL_NAME} but the claimed cluster is FIPS=$FIPS; not running suites whose results would be recorded under the wrong mode"
+          echo "fips-mismatch" >> /shared/failed
+          exit 0
+        fi
 
     # ------------------------------------------------------------- install -------
     - name: install-operator
@@ -338,6 +813,8 @@ spec:
           value: $(params.openshiftVersion)
         - name: CATALOG_IMAGE
           value: $(params.catalogImage)
+        - name: SNAPSHOT_CATALOG_IMAGE
+          value: $(params.snapshotCatalogImage)
         - name: OPERATOR_CHANNEL
           value: $(params.operatorChannel)
         - name: OPERATOR_VERSION
@@ -368,6 +845,7 @@ spec:
             export CATALOG_ONLY=true
             echo "leg starts with $first: creating the catalog only"
           fi
+          export CATALOG_IMAGE="${CATALOG_IMAGE:-$SNAPSHOT_CATALOG_IMAGE}"
           /usr/local/bin/run-and-save-logs.sh /usr/local/bin/install-operator.sh || {
             echo "::error::operator install failed"
             echo "install" >> /shared/failed
@@ -382,6 +860,9 @@ spec:
           mountPath: /shared
         - name: quay-credentials
           mountPath: /quay-credentials
+          readOnly: true
+        - name: github-read
+          mountPath: /github-read
           readOnly: true
       env:
         - name: KUBECONFIG
@@ -404,15 +885,28 @@ spec:
           value: $(params.catalogUrl)
         - name: CATALOG_REVISION
           value: $(params.catalogRevision)
+        # Empty means "the leg decides": run-argocd-e2e-standalone.sh only auto-detects
+        # when ARGOCD_VERSION is unset, so an empty value behaves as if unset.
+        - name: ARGOCD_VERSION
+          value: $(params.argocdVersion)
         # The upgrade target, for run-upgrade-baseline.sh.
         - name: OPERATOR_CHANNEL
           value: $(params.operatorChannel)
         - name: OPERATOR_VERSION
           value: $(params.operatorVersion)
+        - name: PARALLEL_PROCS
+          value: $(params.parallelProcs)
+        # username, password and idp files for the console login, written by claim-cluster.
+        - name: CLUSTER_LOGIN_DIR
+          value: /shared/cluster-login
+      # Requests sized to what the step uses, not to the limit: it mostly waits on the
+      # test cluster (oc, ginkgo), measured 3Mi-1.3Gi across twelve RC legs on
+      # 2026-12-07. 4Gi requests let only six legs fit on the runner's three workers
+      # while they sat mostly idle. The limit keeps room for a Go test build spike.
       computeResources:
         requests:
-          memory: "4Gi"
-          cpu: "1000m"
+          memory: "1536Mi"
+          cpu: "250m"
         limits:
           memory: "8Gi"
           cpu: "2000m"
@@ -449,9 +943,8 @@ spec:
             echo "==================== $s ===================="
             # Distinct log name per suite so artifacts do not collide within a leg.
             export TASK_LOG_NAME="${s%.sh}"
-            # Two legs of one run can share an upgrade baseline, the same path split over
-            # two clusters; its log gets the cluster too, or the second upload replaces the
-            # first. The publish step below names the artifact the same way.
+            # Both legs of a split upgrade run the same baseline; its log gets the cluster
+            # too, or the second upload replaces the first.
             if [[ "$s" == run-upgrade-baseline-from-* ]]; then
               TASK_LOG_NAME+="-$(cat /shared/cluster-name 2>/dev/null || echo unknown)"
             fi
@@ -459,7 +952,14 @@ spec:
             # Suites in a leg share /shared and /tmp/task-logs. Remove the previous
             # suite's result files, or this suite's row would be published with them.
             rm -f /shared/test-results.json /tmp/task-logs/junit-results.xml
-            if /usr/local/bin/run-and-save-logs.sh /usr/local/bin/"$run"; then
+            # PROCS for the parallel suite only: the sequential shards read the same
+            # variable, so exporting it for the whole step would run them in parallel.
+            procs=()
+            if [[ "$run" == run-parallel-tests.sh && -n "${PARALLEL_PROCS:-}" ]]; then
+              procs=(env "PROCS=$PARALLEL_PROCS")
+              echo "running $s with $PARALLEL_PROCS ginkgo processes"
+            fi
+            if ${procs[@]+"${procs[@]}"} /usr/local/bin/run-and-save-logs.sh /usr/local/bin/"$run"; then
               echo "$s PASSED"
               echo "$s pass" >> /shared/suite-results
             else
@@ -477,7 +977,8 @@ spec:
               mv /shared/test-results.json "$counts"
             elif [[ -s /tmp/task-logs/junit-results.xml ]]; then
               python3 /usr/local/bin/parse-test-results.py \
-                /tmp/task-logs/junit-results.xml "$counts" >/dev/null || rm -f "$counts"
+                /tmp/task-logs/junit-results.xml "$counts" >/dev/null 2>&1 \
+                || { rm -f "$counts"; echo "::warning::could not parse the JUnit report for $s"; }
             fi
           done
           # Always zero: the verdict step decides the leg, so that publish and release
@@ -529,11 +1030,14 @@ spec:
           CSV=$(KUBECONFIG=/shared/kubeconfig oc get csv -n "$NAMESPACE" \
                   -o jsonpath='{.items[?(@.spec.displayName=="Red Hat OpenShift GitOps")].metadata.name}' 2>/dev/null | awk '{print $1}')
           export INSTALLED_CSV="${CSV:-}"
+          # Recorded by the claim step from the cluster itself; empty if the claim never got
+          # that far, which publish-results.sh already treats as unknown.
+          FIPS_ENABLED="$(cat /shared/fips-enabled 2>/dev/null || true)"
+          export FIPS_ENABLED
 
-          # Split each failed suite's failures into new and known, for the Slack summary,
-          # against the hand-maintained known-failures.yaml in catalog-results. Only that one
-          # file is fetched. Without it (no deploy key, GitHub down) every failure is new:
-          # the summary gets louder, never quieter.
+          # Split each failed suite's failures into new and known, against the hand-kept
+          # known-failures.yaml in catalog-results. Without that file (no deploy key, GitHub
+          # down) every failure is new: the summary gets louder, never quieter.
           known=/tmp/known-failures.yaml
           if [[ -s /deploy-key/ssh-privatekey ]]; then
             install -m 600 /deploy-key/ssh-privatekey /tmp/results-key
@@ -546,7 +1050,7 @@ spec:
                git -C "$kf" show HEAD:known-failures.yaml > "$known" 2>/dev/null; then
               echo "known failures: $(grep -c '^ *- ' "$known") entries"
             else
-              echo "no known-failures.yaml in catalog-results; every failure counts as new"
+              echo "could not read known-failures.yaml; every failure counts as new"
               rm -f "$known"
             fi
             rm -rf "$kf"; unset GIT_SSH_COMMAND
@@ -556,25 +1060,29 @@ spec:
             [[ "$outcome" == pass ]] && continue
             python3 /usr/local/bin/classify-failures.py "$known" \
               "/shared/suite-counts/${script%.sh}.json" "$script" \
-              "$OPERATOR_CHANNEL" "$OPENSHIFT_VERSION" \
+              "$OPERATOR_CHANNEL" "$OPENSHIFT_VERSION" "$FIPS_ENABLED" \
               > "/shared/suite-failures/${script%.sh}.txt" || \
               echo "::warning::could not classify the failures of $script"
           done < /shared/suite-results
 
           while read -r script outcome; do
             export TEST_SCRIPT="$script"
+            # This suite's own counts; publish-results.sh omits them if there are none.
+            export TEST_RESULTS_FILE="/shared/suite-counts/${script%.sh}.json"
             if [[ "$outcome" == "pass" ]]; then
               export AGGREGATE_STATUS="Succeeded"
             else
               export AGGREGATE_STATUS="Failed"
             fi
-            # Each suite uploaded its own log artifact under this tag; it must match
-            # IMAGE_TAG in run-and-save-logs.sh.
+            # Each suite uploaded its own log artifact under this tag. It is
+            # PIPELINE_RUN_NAME-task-TASK_LOG_NAME, as run-and-save-logs.sh builds it --
+            # the "-logs" in that script names the tarball inside the artifact, not the
+            # tag. Appending it here produced a published command that always answered
+            # "manifest unknown".
             export LOGS_ARTIFACT="${QUAY_REPO}:${PIPELINE_RUN_NAME}-task-${script%.sh}"
             if [[ "$script" == run-upgrade-baseline-from-* ]]; then
               LOGS_ARTIFACT+="-$(cat /shared/cluster-name 2>/dev/null || echo unknown)"
             fi
-            export TEST_RESULTS_FILE="/shared/suite-counts/${script%.sh}.json"
             echo "publishing $script -> $AGGREGATE_STATUS"
             /usr/local/bin/publish-results.sh || \
               echo "::warning::could not publish result for $script"
@@ -583,7 +1091,11 @@ spec:
 
     # ------------------------------------------------------------- release -------
     - name: release-cluster
-      image: registry.redhat.io/openshift4/ose-cli:latest
+      # registry.redhat.io stopped serving :latest for this repo ("This repository does not
+      # use the \"latest\" tag..."), which failed every leg at the first step on 2026-09-24.
+      # This step needs oc and jq and nothing else, and the image the pipeline builds for
+      # its own suites has both -- one fewer registry to depend on.
+      image: $(params.testImageUrl)
       volumeMounts:
         - name: shared
           mountPath: /shared
@@ -603,6 +1115,49 @@ spec:
           echo "no claim recorded — nothing to release"
           exit 0
         fi
+
+        # A HyperShift slot: delete the hosted cluster, then give the slot back. Only if
+        # the Lease is still ours -- if this leg outlived its lifetime, the reaper has
+        # already freed the slot and another leg may hold it now.
+        SLOT=$(cat /shared/hcp-slot 2>/dev/null || true)
+        if [[ -n "$SLOT" ]]; then
+          HOLDER=$(oc get lease "$SLOT" -n hcp-slots -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)
+          if [[ "$HOLDER" != "$CLAIM" ]]; then
+            echo "::warning::$SLOT is held by '${HOLDER:-nobody}', not $CLAIM; leaving it alone"
+            exit 0
+          fi
+          echo "releasing $SLOT (deletes the hosted cluster; the slot's network stays)"
+          oc delete nodepool.hypershift.openshift.io "$SLOT" -n hcp-slots --ignore-not-found --wait=false
+          # The Lease goes only once deletion has started, so the reaper never sees a
+          # live HostedCluster without one. The next holder waits out the teardown.
+          if oc delete hostedcluster.hypershift.openshift.io "$SLOT" -n hcp-slots --ignore-not-found --wait=false; then
+            oc delete lease "$SLOT" -n hcp-slots --ignore-not-found \
+              || echo "::warning::could not delete Lease $SLOT; the reaper frees it when it expires"
+          else
+            echo "::warning::could not delete HostedCluster $SLOT; the reaper deletes it when the Lease expires"
+          fi
+          exit 0
+        fi
+
+        # An OSD cluster: delete it through OCM, which deprovisions it in AWS. If this
+        # fails, the pipeline's finally task tries again, and osd-reaper after that.
+        OSD_ID=$(cat /shared/osd-cluster-id 2>/dev/null || true)
+        if [[ -n "$OSD_ID" ]]; then
+          TOKEN=$(jq -jn --rawfile id /hub/OCM_CLIENT_ID --rawfile s /hub/OCM_CLIENT_SECRET \
+                    '"grant_type=client_credentials&client_id=\($id | rtrimstr("\n") | @uri)&client_secret=\($s | rtrimstr("\n") | @uri)"' \
+                  | curl -sS --fail -X POST --data-binary @- \
+                      https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token \
+                  | jq -r '.access_token // empty')
+          echo "deleting OSD cluster $OSD_ID"
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $TOKEN" \
+                   "https://api.openshift.com/api/clusters_mgmt/v1/clusters/$OSD_ID")
+          case "$CODE" in
+            204|404) echo "OSD cluster $OSD_ID deleted (HTTP $CODE)" ;;
+            *) echo "::warning::deleting OSD cluster $OSD_ID returned HTTP $CODE; the finally task and osd-reaper retry" ;;
+          esac
+          exit 0
+        fi
+
         if ! oc get clusterclaims.hive.openshift.io "$CLAIM" -n "$POOL_NAMESPACE" >/dev/null 2>&1; then
           echo "claim $CLAIM already gone"
           exit 0
@@ -627,9 +1182,8 @@ spec:
         echo "--- suites ---"
         cat /shared/suite-results 2>/dev/null || echo "(none ran)"
 
-        # The same lines with counts added, for the Slack summary. Plain grep, not jq:
-        # this image has neither jq nor python, and both counts files (the Argo CD
-        # suite's and parse-test-results.py's) write "passed" and "failed" as numbers.
+        # The same lines with counts and classified failures, for the run summary. Plain
+        # grep, not jq: this image has neither jq nor python.
         : > "$(results.suites.path)"
         while read -r script outcome; do
           [[ -z "$script" ]] && continue
@@ -641,10 +1195,10 @@ spec:
             [[ -n "$passed" && -n "$failed" ]] && line="$line $passed $failed"
           fi
           echo "$line" >> "$(results.suites.path)"
-          # The suite's failures, already split into new and known and capped by the
-          # publish step; tab-indented, so the summary reads them as belonging to this line.
           cat "/shared/suite-failures/${script%.sh}.txt" >> "$(results.suites.path)" 2>/dev/null
         done < <(cat /shared/suite-results 2>/dev/null)
+        # Never leave the result empty: the summary lines up legs by position.
+        [[ -s "$(results.suites.path)" ]] || echo "no-suites" > "$(results.suites.path)"
 
         if [[ -s /shared/failed ]]; then
           printf 'fail' > "$(results.verdict.path)"

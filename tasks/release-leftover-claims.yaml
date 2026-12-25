@@ -1,5 +1,6 @@
 ---
-# Releases any ClusterClaim a z-stream PipelineRun still holds. Run as a finally task of
+# Releases any cluster a z-stream PipelineRun still holds: a ClusterClaim, a HyperShift slot
+# or an OpenShift Dedicated cluster, whichever clusterSource says. Run as a finally task of
 # catalog-gitops-z-stream.
 #
 # Each leg releases its own claim in its release-cluster step, but a leg that is killed
@@ -12,8 +13,6 @@
 # Claims are found by the hive-ops/pipelinerun label hive-suite-leg puts on them, so this
 # can only touch claims that PipelineRun created, and it uses the same per-pool credential
 # the legs use, whose Role allows deleting claims in that pool and nothing else.
-#
-# Ported from hive-ops' copy of this pipeline, which has had it since its PR #30.
 #
 # A task file rather than the pipeline's inline taskSpec because Konflux resolves the
 # pipeline at the Snapshot's own commit, while tasks are resolved at CATALOG_TASK_REVISION
@@ -32,16 +31,19 @@ spec:
       type: string
     - name: pipelineRunName
       type: string
+    - name: clusterSource
+      type: string
+      default: hive
   volumes:
     - name: hub-kubeconfig
       secret:
         secretName: $(params.hubSecretRef)
   steps:
     - name: release
-      # The image hive-suite-leg's own claim and release steps use, so it is known to pull
-      # here. Not the pipeline's test image: this has to work when the build of that image
-      # is the thing that went wrong.
-      image: registry.redhat.io/openshift4/ose-cli:latest
+      # Not the pipeline's test image: this has to work when the build of that image is the
+      # thing that went wrong. Not ose-cli:latest either: registry.redhat.io stopped serving
+      # that tag. This one needs no registry credentials.
+      image: quay.io/openshift/origin-cli:latest
       volumeMounts:
         - name: hub-kubeconfig
           mountPath: /hub
@@ -50,10 +52,30 @@ spec:
           value: $(params.poolNamespace)
         - name: PIPELINE_RUN
           value: $(params.pipelineRunName)
+        - name: CLUSTER_SOURCE
+          value: $(params.clusterSource)
       script: |
         #!/bin/bash
         set -uo pipefail
         export KUBECONFIG=/hub/kubeconfig
+        # OSD clusters are released by the next step, which can talk to OCM.
+        [[ "$CLUSTER_SOURCE" == osd ]] && exit 0
+        # HyperShift slots this run still holds: the Leases carry the run's label. A
+        # leg that releases normally deletes its own, so anything left is a killed leg.
+        if [[ "$CLUSTER_SOURCE" == hcp ]]; then
+          left=$(oc get leases -n hcp-slots -l "hive-ops/pipelinerun=$PIPELINE_RUN" \
+                   -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+          [[ -z "$left" ]] && echo "no leftover slots for $PIPELINE_RUN — every leg released its own"
+          while IFS= read -r slot; do
+            [[ -z "$slot" ]] && continue
+            echo "releasing leftover $slot (its leg did not reach release-cluster)"
+            oc delete nodepool.hypershift.openshift.io "$slot" -n hcp-slots --ignore-not-found --wait=false
+            oc delete hostedcluster.hypershift.openshift.io "$slot" -n hcp-slots --ignore-not-found --wait=false \
+              && oc delete lease "$slot" -n hcp-slots --ignore-not-found \
+              || echo "::warning::could not release $slot; hcp-slot-reaper frees it when its Lease expires"
+          done <<<"$left"
+          exit 0
+        fi
         # A claim its leg already released stays listed, with a deletionTimestamp, until
         # Hive finishes deprovisioning the cluster; that is not a leftover. (oc's JSONPath
         # has no negated filter, hence the second column, read back in plain bash.)
@@ -80,3 +102,70 @@ spec:
         # Never fail the run from here: a release problem is not a test result, and the
         # claim lifetime remains as the backstop.
         exit 0
+    # OSD clusters this run still has: every leg names its cluster gq<run hash>-<leg
+    # hash>, so the run hash finds exactly this run's clusters. A leg that releases
+    # normally has already deleted its own. A separate step in a stock Python image,
+    # so it needs nothing from earlier tasks and parses OCM's JSON without relying on
+    # what the step above has installed. It deletes only clusters with this run's exact
+    # name pattern that are OSD and that OCM says this service account created. osd-reaper
+    # (hive-ops components/pipeline-runner/osd-reaper-cronjob.yaml) is the backstop if
+    # this fails too.
+    - name: release-osd
+      image: registry.access.redhat.com/ubi9/python-312:latest
+      volumeMounts:
+        - name: hub-kubeconfig
+          mountPath: /hub
+      env:
+        - name: PIPELINE_RUN
+          value: $(params.pipelineRunName)
+        - name: CLUSTER_SOURCE
+          value: $(params.clusterSource)
+      script: |
+        #!/usr/bin/env python3
+        import hashlib, json, os, re, sys, urllib.parse, urllib.request
+        if os.environ["CLUSTER_SOURCE"] != "osd":
+            sys.exit(0)
+        API = "https://api.openshift.com"
+        def read(k):
+            with open(f"/hub/{k}") as f:
+                return f.read().strip()
+        try:
+            form = urllib.parse.urlencode({"grant_type": "client_credentials",
+                "client_id": read("OCM_CLIENT_ID"), "client_secret": read("OCM_CLIENT_SECRET")}).encode()
+            tok = json.load(urllib.request.urlopen(urllib.request.Request(
+                "https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token",
+                data=form), timeout=60))["access_token"]
+            hdr = {"Authorization": f"Bearer {tok}"}
+            def get(path, **q):
+                url = API + path + ("?" + urllib.parse.urlencode(q) if q else "")
+                return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=60))
+            me = get("/api/accounts_mgmt/v1/current_account")["username"]
+            prefix = "gq" + hashlib.md5(os.environ["PIPELINE_RUN"].encode()).hexdigest()[:6] + "-"
+            pattern = re.compile(re.escape(prefix) + r"[0-9a-f]{6}")
+            items = get("/api/clusters_mgmt/v1/clusters", search=f"name like '{prefix}%'", size=100).get("items", [])
+            left = 0
+            for c in items:
+                name, cid = c.get("name", ""), c.get("id")
+                if not pattern.fullmatch(name) or c.get("state") == "uninstalling":
+                    continue
+                if c.get("product", {}).get("id") != "osd":
+                    print(f"{name} ({cid}): not an OSD cluster, leaving it")
+                    continue
+                sub = c.get("subscription", {}).get("href")
+                creator = get(sub, fetchAccounts="true").get("creator", {}).get("username") if sub else None
+                if creator != me:
+                    print(f"{name} ({cid}): created by someone else, leaving it")
+                    continue
+                left += 1
+                print(f"deleting leftover OSD cluster {name} ({cid}, state {c.get('state')})")
+                try:
+                    urllib.request.urlopen(urllib.request.Request(
+                        f"{API}/api/clusters_mgmt/v1/clusters/{cid}", headers=hdr, method="DELETE"), timeout=60)
+                except Exception as e:
+                    print(f"::warning::could not delete {cid}: {e}; osd-reaper retries")
+            if not left:
+                print(f"no leftover OSD clusters for {os.environ['PIPELINE_RUN']}; every leg released its own")
+        except Exception as e:
+            print(f"::warning::could not check for leftover OSD clusters: {e}; osd-reaper retries")
+        # Never fail the run from here, as above.
+        sys.exit(0)

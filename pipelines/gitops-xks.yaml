@@ -1,0 +1,194 @@
+---
+# Runs the gitops-operator xks suites against a non-OpenShift cluster — EKS or GKE,
+# chosen by PLATFORM — with the operator installed from its Helm chart rather than OLM.
+#
+# Reuses the z-stream pipeline's building blocks unchanged: the same test image build and
+# scripts overlay, the same per-leg matrix, the same per-suite result rows in
+# rh-gitops-release-qa/catalog-results. Only the leg differs (xks-suite-leg instead of
+# hive-suite-leg), because obtaining a cluster and installing the operator are exactly the
+# OpenShift-specific parts.
+#
+# Prototype scope: each run targets one existing cluster whose kubeconfig is a Secret on
+# the runner (CLUSTER_SECRET). Because the sequential suites change cluster-scoped state,
+# LEGS should hold a single entry listing every suite for that cluster; two entries would
+# run two legs against the same cluster at once.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: gitops-xks
+spec:
+  description: |
+    Installs the GitOps operator Helm chart on an EKS or GKE cluster and runs the xks
+    suites against it, publishing one result row per suite to catalog-results.
+  params:
+    - name: PLATFORM
+      type: string
+      description: '"eks" or "gke".'
+    - name: CLUSTER_SECRET
+      type: string
+      description: Secret on the runner with a self-contained `kubeconfig` for the cluster.
+    - name: LEGS
+      type: array
+      # One unsharded sequential run, not the z-stream's two shards. The shards exist to
+      # fit OpenShift runs inside a per-task timeout; run-sequential-tests.sh already
+      # defaults to the 240m that the branch's e2e-xks-tests-sequential-ginkgo target uses,
+      # and sharding here only costs a second operator install's worth of drift.
+      default:
+        - run-parallel-tests.sh,run-sequential-tests.sh
+    - name: CHART_REF
+      type: string
+      default: oci://quay.io/anjoseph/openshift-gitops-operator-chart
+    - name: CHART_VERSION
+      type: string
+      default: 1.22.0
+    - name: TEST_REPO_URL
+      type: string
+      default: https://github.com/anandrkskd/gitops-operator
+    - name: TEST_REPO_BRANCH
+      type: string
+      default: port-tests-to-xks
+    - name: LABEL_FILTER
+      type: string
+      default: "!openshift && !xks"
+    - name: GINKGO_SKIP
+      type: string
+      default: ""
+      description: Extra ginkgo --skip regex, added to the suites' own skip lists.
+    - name: GINKGO_FOCUS_FILE
+      type: string
+      default: ""
+      description: >-
+        Ginkgo --focus-file regex: run only specs in matching files. Empty runs
+        everything. For re-running one platform's failures on another to separate a
+        platform problem from a harness one.
+    - name: TEST_IMAGE_REPO
+      type: string
+      default: quay.io/devtools_gitops/test_image
+      description: >-
+        Where the test image this run builds is pushed. quay.io by default; set it to
+        image-registry.openshift-image-registry.svc:5000/gitops-release-test/test-image to
+        build and run without writing to quay.io (e.g. during a quay.io outage). The cached
+        base and testsuites layers are still read from quay.io, which serves pulls even
+        when it refuses writes. Suite log uploads still go to quay.io and only warn if
+        they fail.
+    - name: CATALOG_TASK_URL
+      type: string
+      default: https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines
+    - name: CATALOG_TASK_REVISION
+      type: string
+      default: main
+
+  tasks:
+    - name: build-test-image
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.CATALOG_TASK_URL)
+          - name: revision
+            value: $(params.CATALOG_TASK_REVISION)
+          - name: pathInRepo
+            value: tasks/build-ginkgo-test-image.yaml
+      params:
+        - name: SOURCE_URL
+          value: $(params.CATALOG_TASK_URL)
+        - name: SOURCE_REVISION
+          value: $(params.CATALOG_TASK_REVISION)
+        - name: IMAGE_EXPIRES_AFTER
+          value: "7d"
+        - name: IMAGE_DESTINATION
+          value: $(params.TEST_IMAGE_REPO)
+        - name: LAYER_CACHE_REPO
+          value: quay.io/devtools_gitops/test_image
+
+    - name: overlay-test-scripts
+      runAfter: [build-test-image]
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.CATALOG_TASK_URL)
+          - name: revision
+            value: $(params.CATALOG_TASK_REVISION)
+          - name: pathInRepo
+            value: tasks/overlay-test-scripts.yaml
+      params:
+        - name: BASE_IMAGE_URL
+          value: $(tasks.build-test-image.results.IMAGE_URL)
+        - name: IMAGE_DESTINATION
+          value: $(params.TEST_IMAGE_REPO)
+        - name: SOURCE_URL
+          value: $(params.CATALOG_TASK_URL)
+        - name: SOURCE_REVISION
+          value: $(params.CATALOG_TASK_REVISION)
+
+    - name: run-legs
+      runAfter: [overlay-test-scripts]
+      # Same reasoning as the z-stream pipeline: without it every leg gets Tekton's
+      # 60-minute default, and one leg running parallel plus both sequential shards takes
+      # several hours.
+      timeout: "7h30m0s"
+      matrix:
+        params:
+          - name: suites
+            value: $(params.LEGS)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.CATALOG_TASK_URL)
+          - name: revision
+            value: $(params.CATALOG_TASK_REVISION)
+          - name: pathInRepo
+            value: tasks/xks-suite-leg.yaml
+      params:
+        - name: testImageUrl
+          value: $(tasks.overlay-test-scripts.results.image-url)
+        - name: pipelineRunName
+          value: $(context.pipelineRun.name)
+        - name: platform
+          value: $(params.PLATFORM)
+        - name: clusterSecretRef
+          value: $(params.CLUSTER_SECRET)
+        - name: chartRef
+          value: $(params.CHART_REF)
+        - name: chartVersion
+          value: $(params.CHART_VERSION)
+        - name: labelFilter
+          value: $(params.LABEL_FILTER)
+        - name: ginkgoSkip
+          value: $(params.GINKGO_SKIP)
+        - name: ginkgoFocusFile
+          value: $(params.GINKGO_FOCUS_FILE)
+        - name: testRepoUrl
+          value: $(params.TEST_REPO_URL)
+        - name: testRepoBranch
+          value: $(params.TEST_REPO_BRANCH)
+
+  finally:
+    - name: summary
+      params:
+        - name: verdicts
+          value: $(tasks.run-legs.results.verdict[*])
+        - name: pipelineRunName
+          value: $(context.pipelineRun.name)
+        - name: aggregateStatus
+          value: $(tasks.status)
+      taskSpec:
+        params:
+          - name: verdicts
+            type: array
+          - name: pipelineRunName
+            type: string
+          - name: aggregateStatus
+            type: string
+        steps:
+          - name: report
+            image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+            args: ["$(params.verdicts[*])"]
+            script: |
+              set -uo pipefail
+              echo "xks run $(params.pipelineRunName): $(params.aggregateStatus)"
+              i=0
+              for v in "$@"; do echo "  leg $i: $v"; i=$((i+1)); done
+              echo "Per-suite results are in rh-gitops-release-qa/catalog-results under gitops-xks."
