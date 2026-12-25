@@ -14,7 +14,7 @@ them:
 
 | Path | Contents |
 |---|---|
-| `pipelines/` | Pipelines. `catalog-gitops-z-stream.yaml` is the release test. |
+| `pipelines/` | Pipelines. `catalog-gitops-z-stream.yaml` is the release test, `gitops-xks.yaml` the same idea on EKS and GKE. |
 | `tasks/` | Tasks the pipelines use. `hive-suite-leg.yaml` runs suites on one cluster, from claim to release. |
 | `stepactions/` | Steps shared between tasks |
 | `test-image/` | The image the suites run in, and the scripts that run them |

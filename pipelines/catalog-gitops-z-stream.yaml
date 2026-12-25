@@ -1,6 +1,14 @@
 ---
 # Release-candidate pipeline: everything a z-stream needs, in one PipelineRun.
 #
+# One pipeline for every cluster that runs release tests. On Konflux an IntegrationTestScenario
+# starts it: the gate looks for a label on the release-candidate PR, and the catalog under test
+# comes from the Snapshot. On our own runner a PipelineRun starts it with GATE_LABEL "" and
+# CATALOG_IMAGE set.
+#
+# CATALOG_TASK_URL and CATALOG_TASK_REVISION mean this repository: the tasks, the scripts and
+# the test image come from there. The names are from when this lived in the catalog repository.
+#
 # This is the Konflux port of the downstream z-stream-test-pipeline. Same intent — install
 # the build under test on a real cluster and run the whole suite set against it — but the
 # cluster comes from a Hive ClusterPool rather than Flexy, the catalog under test comes
@@ -52,6 +60,16 @@ spec:
         - run-sequential-tests-shard2.sh
         - run-rollouts-tests.sh
         - run-argocd-e2e-standalone.sh
+    - name: TEST_IMAGE_REPO
+      type: string
+      default: quay.io/devtools_gitops/test_image
+      description: >-
+        Where the test image this run builds is pushed. quay.io by default; set it to
+        image-registry.openshift-image-registry.svc:5000/gitops-release-test/test-image to
+        build and run without writing to quay.io (e.g. during a quay.io outage). The cached
+        base and testsuites layers are still read from quay.io, which serves pulls even
+        when it refuses writes. Suite log uploads still go to quay.io and only warn if
+        they fail.
     - name: CATALOG_TASK_URL
       type: string
       default: https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines
@@ -66,13 +84,33 @@ spec:
       default: latest
     - name: OPERATOR_VERSION
       type: string
+      description: >-
+        Pin the installed version, e.g. "1.21.4". For an upgrade test use the suite
+        run-upgrade-baseline.sh:<channel>[:<version>] in LEGS instead.
       default: ""
+    - name: FIPS_ENABLED
+      type: string
+      default: ""
+      description: >-
+        "true" or "false" to require every leg's claimed cluster to be in that FIPS mode;
+        empty to only record what each cluster turned out to be. The mode is always read
+        from the cluster and published in the result rows either way.
     - name: NAMESPACE
       type: string
       default: openshift-gitops-operator
     - name: TEST_REPO_URL
       type: string
       default: https://github.com/rh-gitops-release-qa/gitops-operator
+    - name: ARGOCD_VERSION
+      type: string
+      default: ""
+      description: >-
+        Pin the Argo CD version the argocd-e2e leg deploys and takes its suite from.
+        Empty (the default) lets the leg ask the installed argocd-server, which is right
+        whenever upstream has a tag for that version. Set it when the release under test
+        ships an Argo CD patch upstream never tagged -- 1.21.5 ships v3.4.10, upstream
+        stops at v3.4.9 -- because the leg fetches install.yaml and the suite from
+        raw.githubusercontent.com/argoproj/argo-cd/<version> and 404s otherwise.
     - name: TEST_REPO_BRANCH
       type: string
       default: konflux-integration-latest
@@ -82,15 +120,6 @@ spec:
     - name: POOL_NAMESPACE
       type: string
       default: hive-pool-1
-    - name: CLAIM_LIFETIME
-      type: string
-      description: >-
-        Must exceed the longest leg, and it applies to every leg — Hive takes one lifetime
-        per claim, so this is sized for the worst case rather than per suite. argocd-e2e
-        is now that worst case; the downstream z-stream task allows it 4h30m. A leg
-        carrying both sequential shards runs about 3h30m; one carrying everything, about
-        6h. The pool caps claims at 8h.
-      default: "6h"
     - name: MIN_WORKERS
       type: string
       description: >-
@@ -100,6 +129,15 @@ spec:
         leg waits 30 minutes, gives the cluster back and runs nothing. "0" turns the check
         off.
       default: "3"
+    - name: CLAIM_LIFETIME
+      type: string
+      description: >-
+        Must exceed the longest leg, and it applies to every leg — Hive takes one lifetime
+        per claim, so this is sized for the worst case rather than per suite. argocd-e2e
+        is now that worst case; the downstream z-stream task allows it 4h30m. A leg
+        carrying both sequential shards runs about 3h30m; one carrying everything, about
+        6h. The pool caps claims at 8h.
+      default: "6h"
     - name: HIVE_HUB_SECRET
       type: string
       default: hive-hub-kubeconfig
@@ -110,6 +148,52 @@ spec:
         PR label required to run. A release run claims one cluster per LEGS entry, so
         this must stay set — without a gate every snapshot would fan out the full
         matrix. Set to empty only for manual testing.
+    - name: CLUSTER_SOURCE
+      type: string
+      default: hive
+      description: >-
+        "hive" leases clusters from POOL_NAME. "hcp" creates HyperShift hosted clusters in
+        the hub's slots instead (hive-ops components/hcp-slots): OPENSHIFT_VERSION picks the release
+        and FIPS_ENABLED the FIPS mode, HIVE_HUB_SECRET must be hcp-slots-hub-kubeconfig,
+        and POOL_NAME/POOL_NAMESPACE are ignored. "osd" creates OpenShift Dedicated (CCS)
+        clusters through OCM: OPENSHIFT_VERSION picks the minor (newest stable z) and
+        FIPS_ENABLED the FIPS mode, HIVE_HUB_SECRET must be the OCM credential secret
+        (ocmosdinstall), and POOL_NAME/POOL_NAMESPACE are ignored.
+    - name: OSD_REGION
+      type: string
+      default: us-east-1
+    - name: OSD_WORKERS
+      type: string
+      default: "3"
+    - name: OSD_INSTANCE_TYPE
+      type: string
+      default: m5.xlarge
+    - name: HCP_WORKERS
+      type: string
+      # A hosted cluster's only nodes are its workers. The upgrade suite and the Redis HA
+      # tests wait for at least 3 nodes (ExpectHasAtLeastXNodes), which Hive clusters meet
+      # with their control-plane nodes.
+      default: "3"
+    - name: HCP_INSTANCE_TYPE
+      type: string
+      default: m6i.xlarge
+    - name: CATALOG_IMAGE
+      type: string
+      default: ""
+      description: >-
+        The catalog image to install from, by digest, e.g. the catalog an unmerged
+        release-candidate PR built. Empty uses the image of the Snapshot under test, which is
+        only known when Konflux started the run (parse-metadata finds it through labels on
+        the PipelineRun). Without either, install-operator falls back to the floating
+        catalog:v<OPENSHIFT_VERSION> tag, the last catalog built from main: a run for a
+        build that is not merged yet would then test the previous one.
+    - name: PARALLEL_PROCS
+      type: string
+      default: ""
+      description: >-
+        Ginkgo processes for run-parallel-tests.sh, which defaults to 4. Its specs spend
+        most of their ~55s waiting on reconciles, so more processes mostly cut wall time.
+        Applies to that suite only; the sequential shards stay at 1.
 
   tasks:
     - name: parse-metadata
@@ -219,6 +303,10 @@ spec:
           value: $(params.CATALOG_TASK_REVISION)
         - name: IMAGE_EXPIRES_AFTER
           value: "7d"
+        - name: IMAGE_DESTINATION
+          value: $(params.TEST_IMAGE_REPO)
+        - name: LAYER_CACHE_REPO
+          value: quay.io/devtools_gitops/test_image
 
     - name: overlay-test-scripts
       runAfter: [build-test-image]
@@ -238,6 +326,8 @@ spec:
       params:
         - name: BASE_IMAGE_URL
           value: $(tasks.build-test-image.results.IMAGE_URL)
+        - name: IMAGE_DESTINATION
+          value: $(params.TEST_IMAGE_REPO)
         - name: SOURCE_URL
           value: $(params.CATALOG_TASK_URL)
         - name: SOURCE_REVISION
@@ -248,14 +338,25 @@ spec:
     # rows it published to catalog-results.
     - name: run-legs
       runAfter: [overlay-test-scripts]
-      when:
-        - input: $(tasks.check-gate.results.proceed)
-          operator: in
-          values: ["true"]
+      # Every leg is one TaskRun, and without this each gets Tekton's default task timeout,
+      # which is 60 minutes on a runner that does not configure one. The FIPS 4.22 six-leg
+      # run on 2026-09-13 lost sequential-shard1 to exactly that: TaskRunTimeout at 1h00m,
+      # mid-suite, on a healthy cluster. Sequential shards take ~2.5h and argocd-e2e longer;
+      # Konflux never showed this only because its default is larger. Declared here rather
+      # than as a runner default so the pipeline behaves the same wherever it runs. Kept
+      # under the launchers' 9h30m pipeline timeout so the leg, not the PipelineRun, is what
+      # times out, and its release step still runs.
+      # Claim wait (up to 100m on a cold pool) + install + six suites (5h20m for v1.22.4-9
+      # on 5.0, 2026-11-12) has to fit; 7h30m no longer did once the claim wait grew.
+      timeout: "8h30m0s"
       matrix:
         params:
           - name: suites
             value: $(params.LEGS)
+      when:
+        - input: $(tasks.check-gate.results.proceed)
+          operator: in
+          values: ["true"]
       taskRef:
         resolver: git
         params:
@@ -278,8 +379,6 @@ spec:
           value: $(params.POOL_NAMESPACE)
         - name: claimLifetime
           value: $(params.CLAIM_LIFETIME)
-        - name: minWorkers
-          value: $(params.MIN_WORKERS)
         - name: openshiftVersion
           value: $(params.OPENSHIFT_VERSION)
         - name: operatorChannel
@@ -292,14 +391,34 @@ spec:
           value: $(params.TEST_REPO_URL)
         - name: testRepoBranch
           value: $(params.TEST_REPO_BRANCH)
+        - name: argocdVersion
+          value: $(params.ARGOCD_VERSION)
         - name: catalogUrl
           value: $(params.CATALOG_TASK_URL)
         - name: catalogRevision
           value: $(params.CATALOG_TASK_REVISION)
-        # The catalog FBC built for this Snapshot. Without it install-operator falls
-        # back to the floating catalog:v<ocp> tag -- main, not the change under test.
+        - name: fipsExpected
+          value: $(params.FIPS_ENABLED)
+        - name: clusterSource
+          value: $(params.CLUSTER_SOURCE)
+        - name: hcpWorkers
+          value: $(params.HCP_WORKERS)
+        - name: hcpInstanceType
+          value: $(params.HCP_INSTANCE_TYPE)
+        - name: osdRegion
+          value: $(params.OSD_REGION)
+        - name: osdWorkers
+          value: $(params.OSD_WORKERS)
+        - name: osdInstanceType
+          value: $(params.OSD_INSTANCE_TYPE)
         - name: catalogImage
+          value: $(params.CATALOG_IMAGE)
+        - name: snapshotCatalogImage
           value: $(tasks.parse-metadata.results.component-container-image)
+        - name: minWorkers
+          value: $(params.MIN_WORKERS)
+        - name: parallelProcs
+          value: $(params.PARALLEL_PROCS)
 
   finally:
     # Finally tasks run however the legs ended, and have their own timeout.
@@ -324,6 +443,8 @@ spec:
           - name: pathInRepo
             value: tasks/release-leftover-claims.yaml
       params:
+        - name: clusterSource
+          value: $(params.CLUSTER_SOURCE)
         - name: hubSecretRef
           value: $(params.HIVE_HUB_SECRET)
         - name: poolNamespace

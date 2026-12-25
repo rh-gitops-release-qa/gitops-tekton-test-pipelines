@@ -8,12 +8,14 @@ reference to a file in this repository, the check makes sure that
   - every parameter passed is one the target declares,
   - every parameter the target requires (no default) is passed.
 
-It also checks that each test-image script a task calls exists.
+It also checks that each test-image script a task calls exists, and the syntax of the
+scripts written inside the YAML.
 
 Usage: scripts/check_tekton.py
 """
 import pathlib
 import re
+import subprocess
 import sys
 
 import yaml
@@ -64,8 +66,27 @@ def check_reference(where, ref, passed, kind):
             errors.append(f"{where}: does not pass {name}, which {path} requires")
 
 
+def check_script(where, step):
+    """Syntax only. Tekton's $(...) references are valid shell as they stand."""
+    script = step.get("script") or ""
+    command = list(step.get("command") or []) + list(step.get("args") or [])
+    if not script and command[:2] in (["/bin/bash", "-c"], ["/bin/sh", "-c"], ["bash", "-c"]):
+        script = command[2]
+    first = script.lstrip().split("\n", 1)[0]
+    if first.startswith("#!") and "python" in first:
+        try:
+            compile(script, where, "exec")
+        except SyntaxError as error:
+            errors.append(f"{where}: {error}")
+    elif script:
+        result = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
+        if result.returncode:
+            errors.append(f"{where}: {result.stderr.strip()}")
+
+
 def check_steps(where, spec):
-    for step in spec.get("steps") or []:
+    for step in (spec.get("steps") or []) + (spec.get("sidecars") or []):
+        check_script(f"{where} step {step.get('name')}", step)
         check_reference(f"{where} step {step.get('name')}", step.get("ref"),
                         params_of(step.get("params")), "StepAction")
 
@@ -96,6 +117,8 @@ def main():
                 check_pipeline(where, spec)
             elif kind == "Task":
                 check_steps(where, spec)
+            elif kind == "StepAction":
+                check_script(where, spec)
             elif kind == "PipelineRun":
                 check_reference(where, spec.get("pipelineRef"),
                                 params_of(spec.get("params")), "Pipeline")
