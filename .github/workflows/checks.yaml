@@ -1,0 +1,26 @@
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Runs on pull requests from forks too, so it must never need a secret.
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Pipelines, tasks and step actions fit together
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml==6.0.3
+          python3 scripts/check_tekton.py
+      - name: Shell scripts
+        run: find test-image scripts -name '*.sh' -print0 | xargs -0 shellcheck -x -S error
+      - name: Python scripts
+        run: python3 -m compileall -q test-image/scripts scripts

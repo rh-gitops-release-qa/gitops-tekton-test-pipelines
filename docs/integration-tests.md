@@ -1,47 +1,15 @@
 # Integration Tests
 
-This directory contains the Konflux integration test infrastructure for the GitOps operator. Tests run on ephemeral
+This describes the Konflux integration test infrastructure for the GitOps operator. Tests run on ephemeral
 HyperShift clusters provisioned by OpenShift CI and exercise the operator installed via OLM from a real FBC catalog image.
 
 ---
 
 ## Directory Layout
 
-```
-.tekton/
-├── integration-tests/
-│   ├── pipelines/                          # Reusable Tekton Pipeline definitions
-│   │   ├── catalog-gitops-operator-e2e.yaml  # Main operator e2e pipeline
-│   │   ├── catalog-argocd-e2e.yaml           # Upstream ArgoCD e2e pipeline
-│   │   └── catalog-gitops-operator-dast.yaml # DAST (ZAP) pipeline
-│   ├── pipelineruns/                       # PipelineRun wrappers with shared PVCs
-│   └── scenarios/                          # IntegrationTestScenario CRs (one file per channel)
-│       ├── paused/                         # scenarios not applied to the tenant; see its README
-│       ├── gitops-operator-tests.yaml      # latest channel (current dev)
-│       ├── gitops-sanity-tests.yaml        # latest channel sanity only
-│       ├── gitops-ui-tests.yaml            # latest channel UI only
-│       ├── gitops-channel-tests-1-21.yaml  # gitops-1.21 channel
-│       ├── gitops-channel-tests-1-20.yaml  # gitops-1.20 channel
-│       ├── gitops-channel-tests-1-19.yaml  # gitops-1.19 channel
-│       ├── gitops-argocd-tests.yaml        # ArgoCD upstream e2e
-│       └── gitops-dast.yaml               # DAST scan
-├── stepactions/
-│   ├── check-gate-labels.yaml             # Gate-label check before running tests
-│   └── extract-image-content-sources.yaml # Extract ImageContentSourcePolicy from catalog
-├── tasks/
-│   ├── build-ginkgo-test-image.yaml       # Build the base test image from Dockerfile
-│   ├── overlay-test-scripts.yaml          # Overlay current scripts onto the built image
-│   ├── prepare-cluster-env.yaml           # Prepare OpenShift CI environment workspace files
-│   ├── install-operator.yaml              # Install gitops-operator via OLM
-│   ├── test-operator.yaml                 # Run e2e test suite
-│   ├── pipeline-wrapup.yaml               # Upload logs, publish results, send Slack
-│   ├── deploy-argocd.yaml                 # Deploy standalone ArgoCD (ArgoCD e2e only)
-│   ├── extract-argocd-image.yaml          # Extract ArgoCD image ref from catalog FBC
-│   ├── generate-catalog.yaml              # Generate FBC catalog from bundle images
-│   ├── test-argocd.yaml                   # Run ArgoCD upstream e2e
-│   └── test-dast.yaml                     # Run RapidAST/ZAP scan
-└── test-image/                            # Test image source — see below
-```
+See the [README](../README.md#layout) for this repository. The `IntegrationTestScenario`s that
+make Konflux run these pipelines stay in the catalog repository, in
+`.tekton/integration-tests/scenarios/`.
 
 ---
 
@@ -205,7 +173,7 @@ Copies all scripts from `scripts/` and config from `config/`. This layer is rebu
 When you need to rebuild the base or testsuites layer:
 
 ```bash
-cd .tekton/test-image
+cd test-image
 
 # Layer 1 — base tools
 podman build -f Dockerfile.base-v1.21 \
@@ -225,7 +193,7 @@ Then update the `FROM` reference in `Dockerfile` to match the new base tag.
 
 The `build-and-push.sh` script automates this:
 ```bash
-bash .tekton/test-image/build-and-push.sh
+bash test-image/build-and-push.sh
 ```
 
 ---
@@ -266,7 +234,7 @@ Artifacts expire after **7 days** (set via the `IMAGE_EXPIRES_AFTER` label on th
 
 ## Results Storage (catalog-results)
 
-Pass/fail summaries are published to a separate git repository: `rh-gitops-midstream/catalog-results`.
+Pass/fail summaries are published to a separate git repository: `rh-gitops-release-qa/catalog-results`.
 
 `publish-results.sh` clones this repo, calls `render-results.py` to update README files, and pushes the commit. The repo renders as a browsable dashboard at its GitHub URL.
 
@@ -399,7 +367,7 @@ To add tests for a new operator channel (e.g. `gitops-1.22`):
    git push origin konflux-integration-1.22
    ```
 
-2. **Create a scenario file** by copying the nearest channel file:
+2. **Create a scenario file** in the catalog repository by copying the nearest channel file:
    ```bash
    cp .tekton/integration-tests/scenarios/gitops-channel-tests-1-21.yaml \
       .tekton/integration-tests/scenarios/gitops-channel-tests-1-22.yaml
@@ -434,4 +402,4 @@ EOF
 ```
 
 **Check the results dashboard:**
-Browse `https://github.com/rh-gitops-midstream/catalog-results` — each OCP version has a `README.md` with a status table.
+Browse `https://github.com/rh-gitops-release-qa/catalog-results` — each OCP version has a `README.md` with a status table.

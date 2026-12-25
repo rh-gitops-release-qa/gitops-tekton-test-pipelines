@@ -21,7 +21,7 @@ spec:
       type: string
     - description: Git URL of catalog repository (used to resolve task definitions only; source URL for builds is auto-derived from SNAPSHOT)
       name: CATALOG_TASK_URL
-      default: "https://github.com/rh-gitops-midstream/catalog"
+      default: "https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines"
       type: string
     - description: Git revision for task definitions (used to resolve task definitions only; source revision for builds is auto-derived from SNAPSHOT)
       name: CATALOG_TASK_REVISION
@@ -97,7 +97,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/hive-pipeline-wrapup.yaml
+            value: tasks/hive-pipeline-wrapup.yaml
       params:
         - name: hubSecretRef
           value: $(params.HIVE_HUB_SECRET)
@@ -183,7 +183,7 @@ spec:
                 - name: revision
                   value: $(params.catalog-task-revision)
                 - name: pathInRepo
-                  value: .tekton/stepactions/check-gate-labels.yaml
+                  value: stepactions/check-gate-labels.yaml
             params:
               - name: gate-labels
                 value: $(params.gate-labels)
@@ -222,7 +222,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/build-ginkgo-test-image.yaml
+            value: tasks/build-ginkgo-test-image.yaml
       params:
         - name: SOURCE_URL
           value: $(params.CATALOG_TASK_URL)
@@ -245,7 +245,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/overlay-test-scripts.yaml
+            value: tasks/overlay-test-scripts.yaml
       params:
         - name: BASE_IMAGE_URL
           value: $(tasks.build-test-image.results.IMAGE_URL)
@@ -264,7 +264,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/hive-install-operator.yaml
+            value: tasks/hive-install-operator.yaml
       params:
         # The catalog FBC built for this Snapshot. Without it install-operator falls back
         # to the floating catalog:v<ocp> tag -- main, not the change under test.
@@ -309,7 +309,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/hive-test-operator.yaml
+            value: tasks/hive-test-operator.yaml
       params:
         - name: hubSecretRef
           value: $(params.HIVE_HUB_SECRET)
@@ -353,7 +353,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/hive-claim-cluster.yaml
+            value: tasks/hive-claim-cluster.yaml
       params:
         - name: hubSecretRef
           value: $(params.HIVE_HUB_SECRET)

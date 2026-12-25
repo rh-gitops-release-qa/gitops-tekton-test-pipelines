@@ -5,7 +5,7 @@ This directory contains the test image used for running integration tests in Kon
 ## Structure
 
 ```
-.tekton/test-image/
+test-image/
 ├── Dockerfile              # Final layer: copies scripts + ArgoCD manifests
 ├── Dockerfile.base         # Layer 1: CLI tools + Go toolchain
 ├── Dockerfile.testsuites   # Layer 2: Pre-compiled Ginkgo + ArgoCD E2E tests
@@ -44,12 +44,12 @@ To update to a new ArgoCD version (e.g., v2.15.0):
    ```bash
    sed 's/namespace: argocd$/namespace: ARGOCD_NAMESPACE_PLACEHOLDER/g' \
      /tmp/argocd-install.yaml \
-     > .tekton/test-image/argocd-${VERSION}-install.yaml
+     > test-image/argocd-${VERSION}-install.yaml
    ```
 
 3. **Verify substitution:**
    ```bash
-   grep "ARGOCD_NAMESPACE_PLACEHOLDER" .tekton/test-image/argocd-${VERSION}-install.yaml
+   grep "ARGOCD_NAMESPACE_PLACEHOLDER" test-image/argocd-${VERSION}-install.yaml
    # Should show 3 matches (ClusterRoleBinding subjects)
    ```
 
@@ -66,7 +66,7 @@ To update to a new ArgoCD version (e.g., v2.15.0):
    ```
 
 6. **Update pipeline default:**
-   Edit `.tekton/integration-tests/pipelines/catalog-argocd-e2e.yaml`:
+   Edit `pipelines/catalog-argocd-e2e.yaml`:
    ```yaml
    - description: ArgoCD version for upstream manifests
      name: ARGOCD_VERSION
@@ -85,7 +85,7 @@ To update to a new ArgoCD version (e.g., v2.15.0):
 
 8. **Clean up old version (optional):**
    ```bash
-   git rm .tekton/test-image/argocd-v2.14.1-install.yaml
+   git rm test-image/argocd-v2.14.1-install.yaml
    ```
 
 ### Why Bundled Manifest?

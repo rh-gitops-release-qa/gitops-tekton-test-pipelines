@@ -80,7 +80,7 @@ spec:
       default: quay.io/devtools_gitops/test_image
     - name: catalogUrl
       type: string
-      default: https://github.com/rh-gitops-midstream/catalog
+      default: https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines
     - name: catalogRevision
       type: string
       default: konflux-integration

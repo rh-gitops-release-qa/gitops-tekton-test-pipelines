@@ -44,7 +44,7 @@ spec:
       description: "Catalog repo revision (for smoke test app source)"
     - name: catalogTaskUrl
       type: string
-      default: https://github.com/rh-gitops-midstream/catalog
+      default: https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines
     - name: catalogTaskRevision
       type: string
       default: konflux-integration
@@ -71,7 +71,7 @@ spec:
           - name: revision
             value: $(params.catalogTaskRevision)
           - name: pathInRepo
-            value: .tekton/stepactions/hive-get-kubeconfig.yaml
+            value: stepactions/hive-get-kubeconfig.yaml
       params:
         - name: hubSecretRef
           value: $(params.hubSecretRef)
