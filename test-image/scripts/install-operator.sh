@@ -13,6 +13,33 @@ set -ex
 source "$(dirname "${BASH_SOURCE[0]}")/lib/wait-for-resources.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
 
+# Pull secrets are only held in files in a private directory, never in a variable or on a
+# command line, so neither `set -x` nor a process listing can show them.
+SECRET_DIR=$(mktemp -d)
+SA_PATCH_PID=""
+cleanup() {
+  [[ -z "$SA_PATCH_PID" ]] || kill "$SA_PATCH_PID" 2>/dev/null || true
+  rm -rf "$SECRET_DIR"
+}
+trap cleanup EXIT
+
+# Writes the cluster's global pull secret to a file. Retries: one `oc get` against a freshly
+# claimed cluster can time out, and an empty result used to fail the install with a JSON
+# parse error.
+read_cluster_pull_secret() {
+  local dest=$1 attempt
+  for attempt in 1 2 3 4 5; do
+    if oc get secret pull-secret -n openshift-config -o jsonpath='{.data.\.dockerconfigjson}' \
+         | base64 -d > "$dest" && [[ -s "$dest" ]]; then
+      return 0
+    fi
+    echo "reading openshift-config/pull-secret failed (attempt ${attempt} of 5)" >&2
+    [[ $attempt -eq 5 ]] || sleep "${PULL_SECRET_RETRY_DELAY:-10}"
+  done
+  echo "ERROR: could not read openshift-config/pull-secret" >&2
+  return 1
+}
+
 MINOR_VERSION=$(echo "${OPENSHIFT_VERSION}" | grep -oP '^\d+\.\d+')
 
 # The catalog under test comes from the Snapshot. It used to be derived from the OpenShift
@@ -42,22 +69,20 @@ echo "Target namespace: ${NAMESPACE}"
 if [[ -f "/quay-pull-credentials/.dockerconfigjson" ]]; then
   # 1a. Patch global pull-secret (may take time to propagate on HyperShift)
   echo "Injecting quay pull credentials into cluster global pull-secret..."
-  # Tracing off while the pull secret is in a variable: `set -x` would print every
-  # registry credential on the cluster into the log, and the log is uploaded to quay.
-  { set +x; } 2>/dev/null
-  EXISTING=$(oc get secret pull-secret -n openshift-config -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d)
-  MERGED=$(echo "$EXISTING" | python3 -c "
+  read_cluster_pull_secret "$SECRET_DIR/existing.json"
+  python3 -c "
 import json, sys
-existing = json.load(sys.stdin)
+existing_path, merged_path = sys.argv[1:]
+with open(existing_path) as f:
+    existing = json.load(f)
 with open('/quay-pull-credentials/.dockerconfigjson') as f:
     extra = json.load(f)
 existing.setdefault('auths', {}).update(extra.get('auths', {}))
-print(json.dumps(existing))
-")
-  oc set data secret/pull-secret -n openshift-config --from-literal=.dockerconfigjson="$MERGED"
-  echo "Injected $(echo "$MERGED" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['auths']))" 2>/dev/null) registry credentials into cluster pull-secret"
-  unset EXISTING MERGED
-  set -x
+with open(merged_path, 'w') as f:
+    json.dump(existing, f)
+print(f\"Merged pull secret has {len(existing['auths'])} registry credentials\")
+" "$SECRET_DIR/existing.json" "$SECRET_DIR/merged.json"
+  oc set data secret/pull-secret -n openshift-config --from-file=.dockerconfigjson="$SECRET_DIR/merged.json"
 
   # 1b. Create additional-pull-secret in kube-system (HyperShift-native mechanism).
   # The Hosted Cluster Config Operator detects this secret and deploys a DaemonSet
@@ -266,7 +291,6 @@ if [[ -f "/quay-pull-credentials/.dockerconfigjson" ]]; then
     done
   ) &
   SA_PATCH_PID=$!
-  trap 'kill "${SA_PATCH_PID:-}" 2>/dev/null || true' EXIT
   echo "Background pull-secret injection started (PID: $SA_PATCH_PID)"
 fi
 
@@ -413,20 +437,17 @@ with open('/quay-pull-credentials/.dockerconfigjson') as f:
 for k in sorted(d.get('auths', {})):
     print(k)
 " 2>/dev/null)
-  # Tracing off again: the cluster pull secret is in a variable until the loop ends.
-  { set +x; } 2>/dev/null
-  CLUSTER_SECRET=$(oc get secret pull-secret -n openshift-config -o jsonpath='{.data.\.dockerconfigjson}' 2>/dev/null | base64 -d)
+  read_cluster_pull_secret "$SECRET_DIR/cluster.json" || true
   MISSING=0
   while IFS= read -r repo; do
-    if echo "$CLUSTER_SECRET" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if '$repo' in d.get('auths',{}) else 1)" 2>/dev/null; then
+    if python3 -c "import json,sys; sys.exit(sys.argv[1] not in json.load(open(sys.argv[2])).get('auths', {}))" \
+         "$repo" "$SECRET_DIR/cluster.json" 2>/dev/null; then
       echo "  OK   $repo"
     else
       echo "  MISS $repo"
       MISSING=$((MISSING + 1))
     fi
   done <<< "$EXPECTED_REPOS"
-  unset CLUSTER_SECRET
-  set -x
   if [[ $MISSING -gt 0 ]]; then
     echo "WARNING: $MISSING repo(s) missing from cluster pull-secret"
   else

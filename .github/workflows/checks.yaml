@@ -22,5 +22,7 @@ jobs:
           python3 scripts/check_tekton.py
       - name: Shell scripts
         run: find test-image scripts -name '*.sh' -print0 | xargs -0 shellcheck -x -S error
+      - name: Tests
+        run: python3 -m unittest discover -s tests
       - name: Python scripts
         run: python3 -m compileall -q test-image/scripts scripts
