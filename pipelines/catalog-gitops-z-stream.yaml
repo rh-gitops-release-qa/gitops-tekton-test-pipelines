@@ -54,7 +54,7 @@ spec:
         - run-argocd-e2e-standalone.sh
     - name: CATALOG_TASK_URL
       type: string
-      default: https://github.com/rh-gitops-midstream/catalog
+      default: https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines
     - name: CATALOG_TASK_REVISION
       type: string
       default: main
@@ -159,7 +159,7 @@ spec:
                 - name: revision
                   value: $(params.catalog-task-revision)
                 - name: pathInRepo
-                  value: .tekton/stepactions/check-gate-labels.yaml
+                  value: stepactions/check-gate-labels.yaml
             params:
               - name: gate-labels
                 value: $(params.gate-labels)
@@ -211,7 +211,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/build-ginkgo-test-image.yaml
+            value: tasks/build-ginkgo-test-image.yaml
       params:
         - name: SOURCE_URL
           value: $(params.CATALOG_TASK_URL)
@@ -234,7 +234,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/overlay-test-scripts.yaml
+            value: tasks/overlay-test-scripts.yaml
       params:
         - name: BASE_IMAGE_URL
           value: $(tasks.build-test-image.results.IMAGE_URL)
@@ -264,7 +264,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/hive-suite-leg.yaml
+            value: tasks/hive-suite-leg.yaml
       params:
         - name: testImageUrl
           value: $(tasks.overlay-test-scripts.results.image-url)
@@ -322,7 +322,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/release-leftover-claims.yaml
+            value: tasks/release-leftover-claims.yaml
       params:
         - name: hubSecretRef
           value: $(params.HIVE_HUB_SECRET)
@@ -341,7 +341,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/z-stream-summary.yaml
+            value: tasks/z-stream-summary.yaml
       params:
         - name: verdicts
           value: $(tasks.run-legs.results.verdict[*])

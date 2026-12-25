@@ -12,7 +12,7 @@ spec:
     catalog, then runs RapidAST/ZAP against the deployed ArgoCD REST API.
 
     Alert thresholds and false-positive suppression rules are configured in
-    .tekton/test-image/config/dast-false-positives.json in this repo.
+    test-image/config/dast-false-positives.json in this repo.
   params:
     - name: SNAPSHOT
       description: Snapshot of the application
@@ -20,7 +20,7 @@ spec:
       type: string
     - name: CATALOG_TASK_URL
       description: Git URL of catalog repository (used to resolve task definitions)
-      default: "https://github.com/rh-gitops-midstream/catalog"
+      default: "https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines"
       type: string
     - name: CATALOG_TASK_REVISION
       description: Git revision for task definitions
@@ -69,7 +69,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/pipeline-wrapup.yaml
+            value: tasks/pipeline-wrapup.yaml
       params:
         - name: clusterCredentialsSecretRef
           value: $(tasks.provision-cluster.results.secretRef)
@@ -145,7 +145,7 @@ spec:
                 - name: revision
                   value: $(params.catalog-task-revision)
                 - name: pathInRepo
-                  value: .tekton/stepactions/check-gate-labels.yaml
+                  value: stepactions/check-gate-labels.yaml
             params:
               - name: gate-labels
                 value: $(params.gate-labels)
@@ -185,7 +185,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/build-ginkgo-test-image.yaml
+            value: tasks/build-ginkgo-test-image.yaml
       params:
         - name: SOURCE_URL
           value: $(params.CATALOG_TASK_URL)
@@ -209,7 +209,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/overlay-test-scripts.yaml
+            value: tasks/overlay-test-scripts.yaml
       params:
         - name: BASE_IMAGE_URL
           value: $(tasks.build-test-image.results.IMAGE_URL)
@@ -233,7 +233,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/prepare-cluster-env.yaml
+            value: tasks/prepare-cluster-env.yaml
       params:
         - name: taskGitUrl
           value: $(params.CATALOG_TASK_URL)
@@ -300,7 +300,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/install-operator.yaml
+            value: tasks/install-operator.yaml
       params:
         - name: testImageUrl
           value: "$(tasks.overlay-test-scripts.results.image-url)"
@@ -329,7 +329,7 @@ spec:
           - name: revision
             value: $(params.CATALOG_TASK_REVISION)
           - name: pathInRepo
-            value: .tekton/tasks/test-dast.yaml
+            value: tasks/test-dast.yaml
       params:
         - name: testImageUrl
           value: "$(tasks.overlay-test-scripts.results.image-url)"

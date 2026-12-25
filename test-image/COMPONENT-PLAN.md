@@ -20,9 +20,9 @@ spec:
   containerImage: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-test-runner
   source:
     git:
-      url: https://github.com/rh-gitops-midstream/catalog.git
+      url: https://github.com/rh-gitops-release-qa/gitops-tekton-test-pipelines.git
       revision: main
-      context: .tekton/test-image
+      context: test-image
       dockerfileUrl: Dockerfile
 ```
 
